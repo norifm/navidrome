@@ -71,7 +71,7 @@ type Options struct {
 	DefaultDownsamplingFormat       string
 	Search                          searchOptions  `json:",omitzero"`
 	Matcher                         matcherOptions `json:",omitzero"`
-	RecentlyAddedByModTime          bool
+	RecentlyAddedBy                 string
 	PreferSortTags                  bool
 	EnableNaturalSorting            bool
 	IgnoredArticles                 string
@@ -287,11 +287,12 @@ type inspectOptions struct {
 }
 
 type pluginsOptions struct {
-	Enabled    bool
-	Folder     Dir
-	CacheSize  string
-	AutoReload bool
-	LogLevel   string
+	Enabled         bool
+	Folder          Dir
+	CacheSize       string
+	AutoReload      bool
+	LogLevel        string
+	MaxTaskDuration time.Duration
 }
 
 type extAuthOptions struct {
@@ -357,6 +358,7 @@ func Load(noConfigDump bool) {
 			mapDeprecatedOption(o.name, o.replacement)
 		}
 	}
+	mapRecentlyAddedByModTime()
 
 	s := clone(current.Load())
 	err := viper.Unmarshal(s, viper.DecodeHook(
@@ -442,7 +444,10 @@ func Load(noConfigDump bool) {
 		s.validateScanSchedule,
 		s.validateBackupSchedule,
 		s.validatePlaylistsPath,
-		s.validatePurgeMissingOption,
+		validateEnum("Scanner.PurgeMissing", &s.Scanner.PurgeMissing,
+			consts.PurgeMissingNever, consts.PurgeMissingAlways, consts.PurgeMissingFull),
+		validateEnum("RecentlyAddedBy", &s.RecentlyAddedBy,
+			consts.RecentlyAddedByScan, consts.RecentlyAddedByBirth, consts.RecentlyAddedByModTime),
 		validateByteSize("MaxImageUploadSize", s.MaxImageUploadSize),
 		validateByteSize("MaxImageSize", s.MaxImageSize),
 		validateURL("ExtAuth.LogoutURL", s.ExtAuth.LogoutURL),
@@ -526,7 +531,7 @@ func Load(noConfigDump bool) {
 }
 
 // deprecatedOptions still work, but will be removed in a future release. An empty
-// replacement means the option is now ignored.
+// replacement means that no other option takes its value.
 var deprecatedOptions = []struct{ name, replacement string }{
 	{"Scanner.GenreSeparators", ""},
 	{"Scanner.GroupAlbumReleases", ""},
@@ -538,6 +543,7 @@ var deprecatedOptions = []struct{ name, replacement string }{
 	{"CoverJpegQuality", "CoverArtQuality"},
 	{"SimilarSongsMatchThreshold", "Matcher.FuzzyThreshold"},
 	{"EnableTranscodingCancellation", "Transcoding.EnableCancellation"},
+	{"RecentlyAddedByModTime", "RecentlyAddedBy"},
 }
 
 var removedOptions = []string{"Spotify.ID", "Spotify.Secret"}
@@ -615,6 +621,18 @@ func mapDeprecatedOption(legacyName, newName string) {
 	// viper.Set outranks the config file, so an explicit replacement must win over the legacy value
 	if viper.IsSet(legacyName) && !explicitlySet(newName) {
 		viper.Set(newName, viper.Get(legacyName))
+	}
+}
+
+// mapRecentlyAddedByModTime overrides the generic mapping, which would copy the legacy boolean as-is.
+func mapRecentlyAddedByModTime() {
+	if !viper.IsSet("RecentlyAddedByModTime") || explicitlySet("RecentlyAddedBy") {
+		return
+	}
+	if viper.GetBool("RecentlyAddedByModTime") {
+		viper.Set("RecentlyAddedBy", consts.RecentlyAddedByModTime)
+	} else {
+		viper.Set("RecentlyAddedBy", consts.RecentlyAddedByScan)
 	}
 }
 
@@ -809,12 +827,97 @@ func (s *Options) disableExternalServices() {
 
 func (s *Options) validatePlaylistsPath() error {
 	for path := range strings.SplitSeq(s.PlaylistsPath, string(filepath.ListSeparator)) {
-		_, err := doublestar.Match(path, "")
+		_, err := doublestar.Match(NormalizePlaylistsPattern(path), "")
 		if err != nil {
 			return fmt.Errorf("invalid PlaylistsPath %q: %w", path, err)
 		}
 	}
 	return nil
+}
+
+// NormalizePlaylistsPattern converts one PlaylistsPath pattern to the form doublestar expects:
+// '/' as the only separator, '\' only as an escape, and no trailing separator.
+func NormalizePlaylistsPattern(pattern string) string {
+	if currentGOOS() == "windows" {
+		pattern = windowsSeparatorsToSlash(pattern)
+	}
+	if trimmed := strings.TrimRight(pattern, "/"); trimmed != "" {
+		return trimmed
+	}
+	return pattern
+}
+
+// windowsSeparatorsToSlash replaces each run of '\' separators with one '/'. Escapes stay, because
+// Windows names can contain brackets and braces.
+func windowsSeparatorsToSlash(pattern string) string {
+	var b strings.Builder
+	b.Grow(len(pattern))
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if inClass {
+			b.WriteByte(c)
+			switch c {
+			case '\\':
+				if i+1 < len(pattern) {
+					b.WriteByte(pattern[i+1])
+					i++
+				}
+			case ']':
+				inClass = false
+			}
+			continue
+		}
+		if c != '\\' {
+			if c == '[' {
+				inClass = true
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if i+1 < len(pattern) && isPlaylistsPatternEscape(pattern, i+1) {
+			b.WriteByte(c)
+			b.WriteByte(pattern[i+1])
+			i++
+			continue
+		}
+		if !strings.HasSuffix(b.String(), "/") {
+			b.WriteByte('/')
+		}
+	}
+	return b.String()
+}
+
+// isPlaylistsPatternEscape reports whether the backslash before pattern[next] is an escape. Before
+// '[' or '{' it is a separator if the closing one is not escaped, as in `Playlists\[0-9]*`.
+func isPlaylistsPatternEscape(pattern string, next int) bool {
+	var closer byte
+	switch pattern[next] {
+	case ']', '}':
+		return true
+	case '[':
+		// A separator is useless at the start or right after '/', so there it can only be an escape.
+		if next == 1 || pattern[next-2] == '/' {
+			return true
+		}
+		closer = ']'
+	case '{':
+		closer = '}'
+	default:
+		return false
+	}
+	for j := next + 1; j < len(pattern); j++ {
+		switch pattern[j] {
+		case '\\':
+			if j+1 < len(pattern) && pattern[j+1] == closer {
+				return true
+			}
+			j++
+		case closer:
+			return false
+		}
+	}
+	return true
 }
 
 // parseLanguages parses a comma-separated language string into a slice.
@@ -833,15 +936,16 @@ func parseLanguages(lang string) []string {
 	return languages
 }
 
-func (s *Options) validatePurgeMissingOption() error {
-	allowedValues := []string{consts.PurgeMissingNever, consts.PurgeMissingAlways, consts.PurgeMissingFull}
-	valid := slices.Contains(allowedValues, s.Scanner.PurgeMissing)
-	if !valid {
-		err := fmt.Errorf("invalid Scanner.PurgeMissing value: '%s'. Must be one of: %v", s.Scanner.PurgeMissing, allowedValues)
-		s.Scanner.PurgeMissing = consts.PurgeMissingNever
+// validateEnum resets value to its first allowed entry when it is not one of them.
+func validateEnum(name string, value *string, allowed ...string) func() error {
+	return func() error {
+		if slices.Contains(allowed, *value) {
+			return nil
+		}
+		err := fmt.Errorf("invalid %s value: '%s'. Must be one of: %v", name, *value, allowed)
+		*value = allowed[0]
 		return err
 	}
-	return nil
 }
 
 func validateByteSize(name, value string) func() error {
@@ -998,7 +1102,7 @@ func setViperDefaults() {
 	viper.SetDefault("search.backend", "fts")
 	viper.SetDefault("matcher.preferstarred", true)
 	viper.SetDefault("matcher.fuzzythreshold", 85)
-	viper.SetDefault("recentlyaddedbymodtime", false)
+	viper.SetDefault("recentlyaddedby", consts.RecentlyAddedByScan)
 	viper.SetDefault("prefersorttags", false)
 	viper.SetDefault("enablenaturalsorting", false)
 	viper.SetDefault("ignoredarticles", "The El La Los Las Le Les Os As O A")
@@ -1074,7 +1178,7 @@ func setViperDefaults() {
 	viper.SetDefault("transcoding.maxconcurrent", 0)
 	viper.SetDefault("transcoding.maxconcurrentperuser", 0)
 	viper.SetDefault("transcoding.enablecancellation", false)
-	viper.SetDefault("agents", "deezer,lastfm,listenbrainz")
+	viper.SetDefault("agents", "deezer,listenbrainz")
 	viper.SetDefault("lastfm.enabled", true)
 	viper.SetDefault("lastfm.language", consts.DefaultInfoLanguage)
 	viper.SetDefault("lastfm.apikey", "")
@@ -1107,6 +1211,7 @@ func setViperDefaults() {
 	viper.SetDefault("plugins.cachesize", "200MB")
 	viper.SetDefault("plugins.autoreload", false)
 	viper.SetDefault("plugins.loglevel", "")
+	viper.SetDefault("plugins.maxtaskduration", time.Hour)
 
 	// DevFlags. These are used to enable/disable debugging and incomplete features
 	viper.SetDefault("devlogsourceline", false)

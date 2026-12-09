@@ -8,20 +8,26 @@ import (
 	"github.com/navidrome/navidrome/conf/configtest"
 	"github.com/navidrome/navidrome/consts"
 	"github.com/navidrome/navidrome/core/auth"
+	"github.com/navidrome/navidrome/db"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
+	"github.com/navidrome/navidrome/persistence"
+	"github.com/navidrome/navidrome/persistence/persistencetest"
 	"github.com/navidrome/navidrome/tests"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
 
 func TestAuth(t *testing.T) {
+	tests.Init(t, false)
 	log.SetLevel(log.LevelFatal)
+	persistencetest.Init(t)
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "Auth Test Suite")
 }
 
 var _ = configtest.RestoreAfterEachSpec()
+var _ = persistencetest.ResetBeforeEachSpec()
 
 const (
 	oneDay = 24 * time.Hour
@@ -34,10 +40,7 @@ var _ = BeforeSuite(func() {
 var _ = Describe("Auth", func() {
 
 	BeforeEach(func() {
-		ds := &tests.MockDataStore{
-			MockedProperty: &tests.MockedPropertyRepo{},
-		}
-		auth.Init(ds)
+		auth.Init(GinkgoT().Context(), persistence.New(db.Db()))
 	})
 
 	Describe("Validate", func() {
@@ -72,11 +75,12 @@ var _ = Describe("Auth", func() {
 	})
 
 	Describe("CreateToken", func() {
-		It("creates a valid token", func() {
+		It("creates a valid expiring token carrying the user's epoch", func() {
 			u := &model.User{
-				ID:       "123",
-				UserName: "johndoe",
-				IsAdmin:  true,
+				ID:         "123",
+				UserName:   "johndoe",
+				IsAdmin:    true,
+				TokenEpoch: 9,
 			}
 			tokenStr, err := auth.CreateToken(u)
 			Expect(err).NotTo(HaveOccurred())
@@ -88,6 +92,8 @@ var _ = Describe("Auth", func() {
 			Expect(claims.Subject).To(Equal("johndoe"))
 			Expect(claims.UserID).To(Equal("123"))
 			Expect(claims.IsAdmin).To(BeTrue())
+			Expect(claims.Epoch).To(Equal(9))
+			Expect(claims.Audience).To(BeEmpty())
 			Expect(claims.ExpiresAt).To(BeTemporally(">", time.Now()))
 		})
 	})
@@ -156,45 +162,18 @@ var _ = Describe("Auth", func() {
 	})
 
 	Describe("CreateAPIToken", func() {
-		var usr *model.User
-
-		BeforeEach(func() {
-			usr = &model.User{ID: "123", UserName: "johndoe", TokenEpoch: 4}
-		})
-
-		It("does not expire", func() {
+		It("does not expire and carries the audience and the user's epoch", func() {
+			usr := &model.User{ID: "123", UserName: "johndoe", TokenEpoch: 4}
 			tokenStr, err := auth.CreateAPIToken(usr, auth.AudienceJellyfin)
 			Expect(err).ToNot(HaveOccurred())
 
 			claims, err := auth.Validate(tokenStr)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(claims.ExpiresAt.IsZero()).To(BeTrue())
-		})
-
-		It("carries the audience and the user's epoch", func() {
-			tokenStr, err := auth.CreateAPIToken(usr, auth.AudienceJellyfin)
-			Expect(err).ToNot(HaveOccurred())
-
-			claims, err := auth.Validate(tokenStr)
-			Expect(err).ToNot(HaveOccurred())
 			Expect(claims.Audience).To(Equal([]string{"jellyfin"}))
 			Expect(claims.Epoch).To(Equal(4))
 			Expect(claims.Subject).To(Equal("johndoe"))
 			Expect(claims.UserID).To(Equal("123"))
-		})
-	})
-
-	Describe("CreateToken with an epoch", func() {
-		It("carries the epoch and still expires", func() {
-			usr := &model.User{ID: "123", UserName: "johndoe", TokenEpoch: 9}
-			tokenStr, err := auth.CreateToken(usr)
-			Expect(err).ToNot(HaveOccurred())
-
-			claims, err := auth.Validate(tokenStr)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(claims.Epoch).To(Equal(9))
-			Expect(claims.Audience).To(BeEmpty())
-			Expect(claims.ExpiresAt).To(BeTemporally(">", time.Now()))
 		})
 	})
 

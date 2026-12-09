@@ -9,12 +9,14 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/core/storage"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/utils"
+	"golang.org/x/text/unicode/norm"
 )
 
 // walkDirTree recursively walks the directory tree starting from the given targetFolders.
@@ -173,6 +175,8 @@ func loadDir(ctx context.Context, job *scanJob, dirPath string, checker *IgnoreC
 			case model.IsImageFile(name):
 				folder.imageFiles[entry.Name()] = entry
 				folder.imagesUpdatedAt = utils.TimeNewest(folder.imagesUpdatedAt, fileInfo.ModTime(), folder.modTime)
+			case job.isLyricsFile(entry.Name()):
+				folder.lyricsFiles[entry.Name()] = entry
 			}
 		}
 	}
@@ -206,9 +210,9 @@ func fullReadDir(ctx context.Context, dir fs.ReadDirFile) []fs.DirEntry {
 	return allEntries
 }
 
-// isDirOrSymlinkToDir returns true if and only if the dirEnt represents a file
-// system directory, or a symbolic link to a directory. Note that if the dirEnt
-// is not a directory but is a symbolic link, this method will resolve by
+// isDirOrSymlinkToDir returns true if the dirEnt represents a file system directory, or a
+// symbolic link to a directory when Scanner.FollowSymlinks is enabled. Note that if the dirEnt
+// is not a directory but is a symbolic link, this method will then resolve it by
 // sending a request to the operating system to follow the symbolic link.
 // originally copied from github.com/karrick/godirwalk, modified to use dirEntry for
 // efficiency for go 1.16 and beyond
@@ -296,7 +300,7 @@ func resolveEntryName(ctx context.Context, fsys fs.FS, dirPath string, entry fs.
 	return "", false
 }
 
-// isDirReadable returns true if the directory represented by dirEnt is readable
+// isDirReadable returns true if the directory at dirPath is readable
 func isDirReadable(ctx context.Context, fsys fs.FS, dirPath string) bool {
 	dir, err := fsys.Open(dirPath)
 	if err != nil {
@@ -348,4 +352,24 @@ func isDirIgnored(name string) bool {
 // folders sometimes start with ellipses), so all of these return false.
 func isDotEntry(name string) bool {
 	return name != "." && strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "..")
+}
+
+func (j *scanJob) isLyricsFile(name string) bool {
+	name = norm.NFC.String(name)
+	return slices.ContainsFunc(j.lyricsSuffixes, func(suffix string) bool {
+		return hasSuffixFold(name, suffix)
+	})
+}
+
+// hasSuffixFold counts runes, not bytes: case folding can change a rune's byte length (ſ and s).
+func hasSuffixFold(name, suffix string) bool {
+	i := len(name)
+	for range utf8.RuneCountInString(suffix) {
+		if i == 0 {
+			return false
+		}
+		_, size := utf8.DecodeLastRuneInString(name[:i])
+		i -= size
+	}
+	return i > 0 && strings.EqualFold(name[i:], suffix)
 }

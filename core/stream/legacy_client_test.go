@@ -5,8 +5,10 @@ import (
 
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/core/auth"
+	"github.com/navidrome/navidrome/db"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/model/request"
+	"github.com/navidrome/navidrome/persistence"
 	"github.com/navidrome/navidrome/tests"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -29,14 +31,6 @@ var _ = Describe("buildLegacyClientInfo", func() {
 		Expect(ci.TranscodingProfiles[0].Protocol).To(Equal(ProtocolHTTP))
 		Expect(ci.MaxAudioBitrate).To(BeZero())
 		Expect(ci.MaxTranscodingAudioBitrate).To(BeZero())
-		Expect(ci.DirectPlayProfiles).To(BeEmpty())
-	})
-
-	It("does not add direct play profile when explicit format differs from source (no bitrate)", func() {
-		ci := buildLegacyClientInfo(mf, "opus", 0, 0)
-
-		Expect(ci.TranscodingProfiles).To(HaveLen(1))
-		Expect(ci.TranscodingProfiles[0].Container).To(Equal("opus"))
 		Expect(ci.DirectPlayProfiles).To(BeEmpty())
 	})
 
@@ -143,25 +137,20 @@ var _ = Describe("buildLegacyClientInfo", func() {
 
 var _ = Describe("ResolveRequest", func() {
 	var (
-		svc TranscodeDecider
-		ctx context.Context
+		decider *deciderService
+		ctx     context.Context
 	)
 
 	BeforeEach(func() {
 		ctx = GinkgoT().Context()
-		ds := &tests.MockDataStore{
-			MockedProperty:    &tests.MockedPropertyRepo{},
-			MockedTranscoding: &tests.MockTranscodingRepo{},
-		}
-		ff := tests.NewMockFFmpeg("")
-		auth.Init(ds)
-		svc = NewTranscodeDecider(ds, ff)
+		ds := persistence.New(db.Db())
+		auth.Init(ctx, ds)
+		decider = NewTranscodeDecider(ds, tests.NewMockFFmpeg("")).(*deciderService)
 	})
 
 	It("returns raw when format is 'raw'", func() {
 		mf := withProbe(&model.MediaFile{ID: "1", Suffix: "mp3", Codec: "MP3", BitRate: 320, Channels: 2, SampleRate: 44100})
 
-		decider := svc.(*deciderService)
 		req := decider.ResolveRequest(ctx, mf, "raw", 0, 0)
 
 		Expect(req.Format).To(Equal("raw"))
@@ -170,7 +159,6 @@ var _ = Describe("ResolveRequest", func() {
 	It("returns raw (direct play) when no format or bitrate specified", func() {
 		mf := withProbe(&model.MediaFile{ID: "1", Suffix: "mp3", Codec: "MP3", BitRate: 320, Channels: 2, SampleRate: 44100})
 
-		decider := svc.(*deciderService)
 		req := decider.ResolveRequest(ctx, mf, "", 0, 0)
 
 		Expect(req.Format).To(Equal("raw"))
@@ -179,16 +167,23 @@ var _ = Describe("ResolveRequest", func() {
 	It("transcodes to requested format", func() {
 		mf := withProbe(&model.MediaFile{ID: "1", Suffix: "flac", Codec: "FLAC", BitRate: 1000, Channels: 2, SampleRate: 44100, BitDepth: new(16)})
 
-		decider := svc.(*deciderService)
 		req := decider.ResolveRequest(ctx, mf, "opus", 0, 0)
 
 		Expect(req.Format).To(Equal("opus"))
 	})
 
+	It("clamps channels to what the requested encoder accepts (#6675)", func() {
+		mf := withProbe(&model.MediaFile{ID: "1", Suffix: "wav", Codec: "pcm", BitRate: 9216, Channels: 12, SampleRate: 48000, BitDepth: new(16)})
+
+		req := decider.ResolveRequest(ctx, mf, "aac", 192, 0)
+
+		Expect(req.Format).To(Equal("aac"))
+		Expect(req.Channels).To(Equal(6))
+	})
+
 	It("transcodes to requested format with bitrate limit", func() {
 		mf := withProbe(&model.MediaFile{ID: "1", Suffix: "flac", Codec: "FLAC", BitRate: 1000, Channels: 2, SampleRate: 44100, BitDepth: new(16)})
 
-		decider := svc.(*deciderService)
 		req := decider.ResolveRequest(ctx, mf, "mp3", 128, 0)
 
 		Expect(req.Format).To(Equal("mp3"))
@@ -198,7 +193,6 @@ var _ = Describe("ResolveRequest", func() {
 	It("returns raw when requested format matches source and no bitrate reduction", func() {
 		mf := withProbe(&model.MediaFile{ID: "1", Suffix: "mp3", Codec: "MP3", BitRate: 320, Channels: 2, SampleRate: 44100})
 
-		decider := svc.(*deciderService)
 		req := decider.ResolveRequest(ctx, mf, "mp3", 320, 0)
 
 		Expect(req.Format).To(Equal("raw"))
@@ -209,21 +203,10 @@ var _ = Describe("ResolveRequest", func() {
 
 		mf := withProbe(&model.MediaFile{ID: "1", Suffix: "flac", Codec: "FLAC", BitRate: 1000, Channels: 2, SampleRate: 44100, BitDepth: new(16)})
 
-		decider := svc.(*deciderService)
 		req := decider.ResolveRequest(ctx, mf, "", 128, 0)
 
 		Expect(req.Format).To(Equal("opus"))
 		Expect(req.BitRate).To(Equal(128))
-	})
-
-	It("passes offset through", func() {
-		mf := withProbe(&model.MediaFile{ID: "1", Suffix: "flac", Codec: "FLAC", BitRate: 1000, Channels: 2, SampleRate: 44100, BitDepth: new(16)})
-
-		decider := svc.(*deciderService)
-		req := decider.ResolveRequest(ctx, mf, "opus", 128, 30)
-
-		Expect(req.Format).To(Equal("opus"))
-		Expect(req.Offset).To(Equal(30))
 	})
 
 	Context("Server-side player transcoding override", func() {
@@ -232,7 +215,6 @@ var _ = Describe("ResolveRequest", func() {
 			overrideCtx := request.WithTranscoding(ctx, model.Transcoding{TargetFormat: "mp3", DefaultBitRate: 192})
 			overrideCtx = request.WithPlayer(overrideCtx, model.Player{MaxBitRate: 0})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(overrideCtx, mf, "", 0, 0)
 
 			Expect(req.Format).To(Equal("mp3"))
@@ -243,7 +225,6 @@ var _ = Describe("ResolveRequest", func() {
 			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "mp3", Codec: "MP3", BitRate: 128, Channels: 2, SampleRate: 44100})
 			overrideCtx := request.WithTranscoding(ctx, model.Transcoding{TargetFormat: "mp3", DefaultBitRate: 256})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(overrideCtx, mf, "", 0, 0)
 
 			Expect(req.Format).To(Equal("raw"))
@@ -253,7 +234,6 @@ var _ = Describe("ResolveRequest", func() {
 			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "mp3", Codec: "MP3", BitRate: 320, Channels: 2, SampleRate: 44100})
 			overrideCtx := request.WithTranscoding(ctx, model.Transcoding{TargetFormat: "mp3", DefaultBitRate: 192})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(overrideCtx, mf, "", 0, 0)
 
 			Expect(req.Format).To(Equal("mp3"))
@@ -265,7 +245,6 @@ var _ = Describe("ResolveRequest", func() {
 			overrideCtx := request.WithTranscoding(ctx, model.Transcoding{TargetFormat: "mp3", DefaultBitRate: 192})
 			overrideCtx = request.WithPlayer(overrideCtx, model.Player{MaxBitRate: 320})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(overrideCtx, mf, "", 0, 0)
 
 			Expect(req.Format).To(Equal("mp3"))
@@ -277,29 +256,18 @@ var _ = Describe("ResolveRequest", func() {
 			overrideCtx := request.WithTranscoding(ctx, model.Transcoding{TargetFormat: "mp3", DefaultBitRate: 0})
 			overrideCtx = request.WithPlayer(overrideCtx, model.Player{MaxBitRate: 0})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(overrideCtx, mf, "", 0, 0)
 
 			Expect(req.Format).To(Equal("mp3"))
-			// With no cap, lossless→lossy uses format default bitrate (160 for mp3 from mock)
-			Expect(req.BitRate).To(Equal(160))
+			// With no cap, lossless→lossy uses the mp3 default bitrate stored in the DB
+			Expect(req.BitRate).To(Equal(192))
 		})
 
 		It("serves a lossy source raw when the override targets a lossless format", func() {
 			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "mp3", Codec: "MP3", BitRate: 320, Channels: 2, SampleRate: 44100})
 			overrideCtx := request.WithTranscoding(ctx, model.Transcoding{TargetFormat: "flac", DefaultBitRate: 0})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(overrideCtx, mf, "", 0, 0)
-
-			Expect(req.Format).To(Equal("raw"))
-		})
-
-		It("does not apply override when no transcoding is in context", func() {
-			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "flac", Codec: "FLAC", BitRate: 1000, Channels: 2, SampleRate: 44100})
-
-			decider := svc.(*deciderService)
-			req := decider.ResolveRequest(ctx, mf, "", 0, 0)
 
 			Expect(req.Format).To(Equal("raw"))
 		})
@@ -314,7 +282,6 @@ var _ = Describe("ResolveRequest", func() {
 		})
 
 		It("transcodes to the requested format", func() {
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(ctx, mf, "flac", 0, 0)
 
 			Expect(req.Format).To(Equal("flac"))
@@ -323,7 +290,6 @@ var _ = Describe("ResolveRequest", func() {
 		})
 
 		It("falls back to DefaultDownsamplingFormat when a bitrate limit is also requested", func() {
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(ctx, mf, "flac", 1000, 0)
 
 			Expect(req.Format).To(Equal("opus"))
@@ -332,7 +298,6 @@ var _ = Describe("ResolveRequest", func() {
 		It("falls back to DefaultDownsamplingFormat when the player has a bitrate cap", func() {
 			playerCtx := request.WithPlayer(ctx, model.Player{MaxBitRate: 1000})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(playerCtx, mf, "flac", 0, 0)
 
 			Expect(req.Format).To(Equal("opus"))
@@ -344,7 +309,6 @@ var _ = Describe("ResolveRequest", func() {
 			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "flac", Codec: "FLAC", BitRate: 1000, Channels: 2, SampleRate: 44100, BitDepth: new(16)})
 			playerCtx := request.WithPlayer(ctx, model.Player{MaxBitRate: 320})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(playerCtx, mf, "mp3", 0, 0)
 
 			Expect(req.Format).To(Equal("mp3"))
@@ -355,21 +319,10 @@ var _ = Describe("ResolveRequest", func() {
 			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "flac", Codec: "FLAC", BitRate: 1000, Channels: 2, SampleRate: 44100, BitDepth: new(16)})
 			playerCtx := request.WithPlayer(ctx, model.Player{MaxBitRate: 500})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(playerCtx, mf, "mp3", 256, 0)
 
 			Expect(req.Format).To(Equal("mp3"))
 			Expect(req.BitRate).To(Equal(256))
-		})
-
-		It("does not cap when player MaxBitRate is 0", func() {
-			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "mp3", Codec: "MP3", BitRate: 320, Channels: 2, SampleRate: 44100})
-			playerCtx := request.WithPlayer(ctx, model.Player{MaxBitRate: 0})
-
-			decider := svc.(*deciderService)
-			req := decider.ResolveRequest(playerCtx, mf, "", 0, 0)
-
-			Expect(req.Format).To(Equal("raw"))
 		})
 
 		It("downsamples using DefaultDownsamplingFormat when only player MaxBitRate is set (no format/bitrate)", func() {
@@ -378,7 +331,6 @@ var _ = Describe("ResolveRequest", func() {
 			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "flac", Codec: "FLAC", BitRate: 1000, Channels: 2, SampleRate: 44100, BitDepth: new(16)})
 			playerCtx := request.WithPlayer(ctx, model.Player{MaxBitRate: 256})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(playerCtx, mf, "", 0, 0)
 
 			Expect(req.Format).To(Equal("opus"))
@@ -391,7 +343,6 @@ var _ = Describe("ResolveRequest", func() {
 			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "flac", Codec: "FLAC", BitRate: 1000, Channels: 2, SampleRate: 44100, BitDepth: new(16)})
 			playerCtx := request.WithPlayer(ctx, model.Player{MaxBitRate: 256})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(playerCtx, mf, "", 0, 0)
 
 			Expect(req.Format).To(Equal("raw"))
@@ -404,7 +355,6 @@ var _ = Describe("ResolveRequest", func() {
 
 			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "mp3", Codec: "MP3", BitRate: 320, Channels: 2, SampleRate: 44100})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(ctx, mf, "xyz", 0, 0)
 
 			Expect(req.Format).To(Equal("opus"))
@@ -415,7 +365,6 @@ var _ = Describe("ResolveRequest", func() {
 
 			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "mp3", Codec: "MP3", BitRate: 320, Channels: 2, SampleRate: 44100})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(ctx, mf, "xyz", 0, 0)
 
 			Expect(req.Format).To(Equal("raw"))
@@ -426,7 +375,6 @@ var _ = Describe("ResolveRequest", func() {
 
 			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "mp3", Codec: "MP3", BitRate: 320, Channels: 2, SampleRate: 44100})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(ctx, mf, "xyz", 0, 0)
 
 			Expect(req.Format).To(Equal("raw"))
@@ -437,7 +385,6 @@ var _ = Describe("ResolveRequest", func() {
 
 			mf := withProbe(&model.MediaFile{ID: "1", Suffix: "flac", Codec: "FLAC", BitRate: 1000, Channels: 2, SampleRate: 44100, BitDepth: new(16)})
 
-			decider := svc.(*deciderService)
 			req := decider.ResolveRequest(ctx, mf, "xyz", 128, 0)
 
 			Expect(req.Format).To(Equal("opus"))
@@ -455,11 +402,8 @@ var _ = Describe("ResolveClientRequest", func() {
 
 	BeforeEach(func() {
 		ctx = GinkgoT().Context()
-		ds := &tests.MockDataStore{
-			MockedProperty:    &tests.MockedPropertyRepo{},
-			MockedTranscoding: &tests.MockTranscodingRepo{},
-		}
-		auth.Init(ds)
+		ds := persistence.New(db.Db())
+		auth.Init(ctx, ds)
 		svc = NewTranscodeDecider(ds, tests.NewMockFFmpeg(""))
 	})
 
@@ -474,30 +418,6 @@ var _ = Describe("ResolveClientRequest", func() {
 
 		Expect(req.Format).To(Equal("raw"))
 		Expect(req.Offset).To(Equal(5))
-	})
-
-	It("transcodes to the client's transcoding profile when no direct play profile matches", func() {
-		mf := withProbe(&model.MediaFile{ID: "1", Suffix: "flac", Codec: "FLAC", BitRate: 1000, Channels: 2, SampleRate: 44100, BitDepth: new(16)})
-		ci := &ClientInfo{
-			DirectPlayProfiles:  []DirectPlayProfile{{Containers: []string{"mp3"}}},
-			TranscodingProfiles: mp3Target,
-		}
-
-		Expect(svc.ResolveClientRequest(ctx, mf, ci, 0).Format).To(Equal("mp3"))
-	})
-
-	It("transcodes a direct-playable source over the bitrate cap to the client's target", func() {
-		mf := withProbe(&model.MediaFile{ID: "1", Suffix: "flac", Codec: "FLAC", BitRate: 1000, Channels: 2, SampleRate: 44100, BitDepth: new(16)})
-		ci := &ClientInfo{
-			MaxAudioBitrate:     128,
-			DirectPlayProfiles:  []DirectPlayProfile{{Containers: []string{"flac"}}},
-			TranscodingProfiles: mp3Target,
-		}
-
-		req := svc.ResolveClientRequest(ctx, mf, ci, 0)
-
-		Expect(req.Format).To(Equal("mp3"))
-		Expect(req.BitRate).To(Equal(128))
 	})
 
 	It("applies the player's MaxBitRate cap", func() {

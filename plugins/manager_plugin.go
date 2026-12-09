@@ -15,7 +15,7 @@ import (
 // plugin represents a loaded plugin
 type plugin struct {
 	name         string // Plugin name (from filename)
-	path         string // Path to the wasm file
+	path         string // Path to the .ndp package
 	manifest     *Manifest
 	compiled     *extism.CompiledPlugin
 	capabilities []Capability // Auto-detected capabilities based on exported functions
@@ -25,6 +25,7 @@ type plugin struct {
 	libraries    libraryAccess
 	lyricsSem    chan struct{}   // Caps concurrent lyrics calls (see LyricsPlugin.GetLyrics)
 	fsConfig     wazero.FSConfig // Sandboxed library mounts, nil if no filesystem permission
+	streams      *streamTable    // Stream handles of this plugin's calls
 }
 
 // instanceConfig is used by every call site, so all instances get the sandboxed mounts.

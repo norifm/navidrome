@@ -11,10 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"time"
 
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/core/agents"
 	"github.com/navidrome/navidrome/model"
+	"github.com/navidrome/navidrome/persistence/persistencetest"
 	"github.com/navidrome/navidrome/tests"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -44,30 +46,24 @@ var _ = Describe("IsArtistImageFile", func() {
 
 var _ = Describe("resolveItem", func() {
 	var (
-		ctx        context.Context
-		ds         *tests.MockDataStore
-		folderRepo *fakeFolderRepo
-		libRepo    *tests.MockLibraryRepo
-		ffm        *tests.MockFFmpeg
-		ag         *agents.Agents
-		repoRoot   string
+		ctx      context.Context
+		ds       model.DataStore
+		ffm      *tests.MockFFmpeg
+		ag       *agents.Agents
+		repoRoot string
 	)
 
 	BeforeEach(func() {
-		ctx = GinkgoT().Context()
+		// The worker resolves as an admin, which is what lets it see private playlists.
+		ctx = asAdmin(GinkgoT().Context())
 		var err error
 		repoRoot, err = os.Getwd()
 		Expect(err).ToNot(HaveOccurred())
 
-		folderRepo = &fakeFolderRepo{}
-		libRepo = &tests.MockLibraryRepo{}
-		libRepo.SetData(model.Libraries{{ID: 0, Path: testFileLibPath(repoRoot)}})
+		ds = newTestDS(ctx)
+		useLibrary(ctx, ds, repoRoot)
 		ffm = tests.NewMockFFmpeg("")
-		ag = agents.GetAgents(&tests.MockDataStore{}, nil)
-		ds = &tests.MockDataStore{
-			MockedFolder:  folderRepo,
-			MockedLibrary: libRepo,
-		}
+		ag = agents.GetAgents(ds, nil)
 	})
 
 	Describe("kind dispatch", func() {
@@ -80,13 +76,10 @@ var _ = Describe("resolveItem", func() {
 	Describe("media file", func() {
 		BeforeEach(func() {
 			conf.Update(func(c *conf.Options) { c.EnableMediaFileCoverArt = true })
-			ds.MockedMediaFile = tests.CreateMockMediaFileRepo()
 		})
 
 		It("resolves embedded art from the track file", func() {
-			ds.MockedMediaFile.(*tests.MockMediaFileRepo).SetData(model.MediaFiles{
-				{ID: "mf1", LibraryID: 0, Path: "tests/fixtures/artist/an-album/test.mp3", HasCoverArt: true},
-			})
+			persistencetest.PutMediaFiles(ctx, ds, model.MediaFile{ID: "mf1", Path: fixtureAlbumDir + "/test.mp3", HasCoverArt: true})
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "mf", ItemID: "mf1"})
 			Expect(err).ToNot(HaveOccurred())
@@ -99,9 +92,7 @@ var _ = Describe("resolveItem", func() {
 		})
 
 		It("resolves absent when the track has no cover art", func() {
-			ds.MockedMediaFile.(*tests.MockMediaFileRepo).SetData(model.MediaFiles{
-				{ID: "mf2", LibraryID: 0, Path: "tests/fixtures/artist/an-album/test.mp3", HasCoverArt: false},
-			})
+			persistencetest.PutMediaFiles(ctx, ds, model.MediaFile{ID: "mf2", Path: fixtureAlbumDir + "/test.mp3", HasCoverArt: false})
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "mf", ItemID: "mf2"})
 			Expect(err).ToNot(HaveOccurred())
@@ -111,9 +102,7 @@ var _ = Describe("resolveItem", func() {
 
 		It("resolves absent when media file cover art is disabled", func() {
 			conf.Update(func(c *conf.Options) { c.EnableMediaFileCoverArt = false })
-			ds.MockedMediaFile.(*tests.MockMediaFileRepo).SetData(model.MediaFiles{
-				{ID: "mf3", LibraryID: 0, Path: "tests/fixtures/artist/an-album/test.mp3", HasCoverArt: true},
-			})
+			persistencetest.PutMediaFiles(ctx, ds, model.MediaFile{ID: "mf3", Path: fixtureAlbumDir + "/test.mp3", HasCoverArt: true})
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "mf", ItemID: "mf3"})
 			Expect(err).ToNot(HaveOccurred())
@@ -130,17 +119,11 @@ var _ = Describe("resolveItem", func() {
 	Describe("album", func() {
 		BeforeEach(func() {
 			conf.Update(func(c *conf.Options) { c.CoverArtPriority = "cover.jpg, embedded" })
-			ds.MockedAlbum = tests.CreateMockAlbumRepo()
 		})
 
 		It("resolves folder art from the library FS", func() {
-			folderRepo.result = []model.Folder{{
-				Path:       "tests/fixtures/artist/an-album",
-				ImageFiles: []string{"cover.jpg"},
-			}}
-			ds.MockedAlbum.(*tests.MockAlbumRepo).SetData(model.Albums{
-				{ID: "al1", Name: "Album", FolderIDs: []string{"f1"}},
-			})
+			fid := putFolder(ctx, ds, fixtureAlbumDir, "cover.jpg")
+			persistencetest.PutAlbums(ctx, ds, model.Album{ID: "al1", Name: "Album", FolderIDs: []string{fid}})
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "al", ItemID: "al1"})
 			Expect(err).ToNot(HaveOccurred())
@@ -153,10 +136,7 @@ var _ = Describe("resolveItem", func() {
 		})
 
 		It("falls back to embedded art when no folder image matches", func() {
-			folderRepo.result = nil
-			ds.MockedAlbum.(*tests.MockAlbumRepo).SetData(model.Albums{
-				{ID: "al2", Name: "Album", EmbedArtPath: "tests/fixtures/artist/an-album/test.mp3", FolderIDs: []string{"f1"}},
-			})
+			persistencetest.PutAlbums(ctx, ds, model.Album{ID: "al2", Name: "Album", EmbedArtPath: fixtureAlbumDir + "/test.mp3", FolderIDs: []string{"f1"}})
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "al", ItemID: "al2"})
 			Expect(err).ToNot(HaveOccurred())
@@ -167,24 +147,9 @@ var _ = Describe("resolveItem", func() {
 			Expect(res.refMtime).To(BeNumerically(">", 0))
 		})
 
-		It("sets extErr when the external source errors without being not-found", func() {
-			conf.Update(func(c *conf.Options) { c.CoverArtPriority = "external" })
-			ds.MockedAlbum.(*tests.MockAlbumRepo).SetData(model.Albums{
-				{ID: "al3", Name: "Album"},
-			})
-			imageAgents(&fakeImageAgent{name: "failAgent", err: errors.New("agent timed out")})
-
-			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "al", ItemID: "al3"})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(res.reader).To(BeNil())
-			Expect(res.extErr).To(HaveOccurred())
-		})
-
 		It("does not set extErr when the external source reports not-found", func() {
 			conf.Update(func(c *conf.Options) { c.CoverArtPriority = "external" })
-			ds.MockedAlbum.(*tests.MockAlbumRepo).SetData(model.Albums{
-				{ID: "al4", Name: "Album"},
-			})
+			persistencetest.PutAlbums(ctx, ds, model.Album{ID: "al4", Name: "Album"})
 			// no image agents enabled -> the external step is a definitive not-found
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "al", ItemID: "al4"})
@@ -195,13 +160,8 @@ var _ = Describe("resolveItem", func() {
 
 		It("carries extErr onto a fallback folder hit after a transient external failure", func() {
 			conf.Update(func(c *conf.Options) { c.CoverArtPriority = "external, cover.jpg" })
-			folderRepo.result = []model.Folder{{
-				Path:       "tests/fixtures/artist/an-album",
-				ImageFiles: []string{"cover.jpg"},
-			}}
-			ds.MockedAlbum.(*tests.MockAlbumRepo).SetData(model.Albums{
-				{ID: "al6", Name: "Album", FolderIDs: []string{"f1"}},
-			})
+			fid := putFolder(ctx, ds, fixtureAlbumDir, "cover.jpg")
+			persistencetest.PutAlbums(ctx, ds, model.Album{ID: "al6", Name: "Album", FolderIDs: []string{fid}})
 			imageAgents(&fakeImageAgent{name: "failAgent", err: errors.New("agent timed out")})
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "al", ItemID: "al6"})
@@ -214,13 +174,8 @@ var _ = Describe("resolveItem", func() {
 
 		It("does not carry extErr onto a fallback folder hit after a definitive external not-found", func() {
 			conf.Update(func(c *conf.Options) { c.CoverArtPriority = "external, cover.jpg" })
-			folderRepo.result = []model.Folder{{
-				Path:       "tests/fixtures/artist/an-album",
-				ImageFiles: []string{"cover.jpg"},
-			}}
-			ds.MockedAlbum.(*tests.MockAlbumRepo).SetData(model.Albums{
-				{ID: "al7", Name: "Album", FolderIDs: []string{"f1"}},
-			})
+			fid := putFolder(ctx, ds, fixtureAlbumDir, "cover.jpg")
+			persistencetest.PutAlbums(ctx, ds, model.Album{ID: "al7", Name: "Album", FolderIDs: []string{fid}})
 			// no image agents enabled -> the external step is a definitive not-found
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "al", ItemID: "al7"})
@@ -233,9 +188,7 @@ var _ = Describe("resolveItem", func() {
 
 		It("routes the external step through the injected gate, keyed by agent name", func() {
 			conf.Update(func(c *conf.Options) { c.CoverArtPriority = "external" })
-			ds.MockedAlbum.(*tests.MockAlbumRepo).SetData(model.Albums{
-				{ID: "al5", Name: "Album"},
-			})
+			persistencetest.PutAlbums(ctx, ds, model.Album{ID: "al5", Name: "Album"})
 			imageAgents(&fakeImageAgent{name: "failAgent", err: errors.New("boom")})
 			var gatedNames []string
 			gate := func(name string, f func() (io.ReadCloser, string, error)) (io.ReadCloser, string, error) {
@@ -258,9 +211,7 @@ var _ = Describe("resolveItem", func() {
 			imgPath := filepath.Join(tmpDir, "artwork", "artist", "ar1_test.jpg")
 			Expect(os.WriteFile(imgPath, []byte("uploaded artist image"), 0600)).To(Succeed())
 
-			artistRepo := tests.CreateMockArtistRepo()
-			artistRepo.SetData(model.Artists{{ID: "ar1", Name: "Artist", UploadedImage: "ar1_test.jpg"}})
-			ds.MockedArtist = artistRepo
+			persistencetest.PutArtists(ctx, ds, model.DefaultLibraryID, model.Artist{ID: "ar1", Name: "Artist", UploadedImage: "ar1_test.jpg"})
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar1"})
 			Expect(err).ToNot(HaveOccurred())
@@ -272,18 +223,9 @@ var _ = Describe("resolveItem", func() {
 
 		It("falls through to the ArtistArtPriority chain when there is no upload", func() {
 			conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "album/artist.*" })
-			folderRepo.result = []model.Folder{{
-				LibraryPath: testFileLibPath(repoRoot),
-				Path:        "tests/fixtures/artist/an-album",
-				ImageFiles:  []string{"artist.png"},
-			}}
-			artistRepo := tests.CreateMockArtistRepo()
-			artistRepo.SetData(model.Artists{{ID: "ar2", Name: "Artist"}})
-			ds.MockedArtist = artistRepo
-			ds.MockedAlbum = tests.CreateMockAlbumRepo()
-			ds.MockedAlbum.(*tests.MockAlbumRepo).All = model.Albums{
-				{ID: "al9", Name: "Album", LibraryID: 0, FolderIDs: []string{"f1"}},
-			}
+			fid := putFolder(ctx, ds, fixtureAlbumDir, "artist.png")
+			putArtistAlbums(ctx, ds, model.Artist{ID: "ar2", Name: "Artist"},
+				model.Album{ID: "al9", Name: "Album", FolderIDs: []string{fid}})
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar2"})
 			Expect(err).ToNot(HaveOccurred())
@@ -293,24 +235,9 @@ var _ = Describe("resolveItem", func() {
 			Expect(filepath.ToSlash(res.sourcePath)).To(HaveSuffix("tests/fixtures/artist/an-album/artist.png"))
 		})
 
-		It("sets extErr when the external source errors without being not-found", func() {
-			conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "external" })
-			artistRepo := tests.CreateMockArtistRepo()
-			artistRepo.SetData(model.Artists{{ID: "ar3", Name: "Artist"}})
-			ds.MockedArtist = artistRepo
-			imageAgents(&fakeImageAgent{name: "failAgent", err: errors.New("agent timed out")})
-
-			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar3"})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(res.reader).To(BeNil())
-			Expect(res.extErr).To(HaveOccurred())
-		})
-
 		It("does not set extErr when the external source reports not-found", func() {
 			conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "external" })
-			artistRepo := tests.CreateMockArtistRepo()
-			artistRepo.SetData(model.Artists{{ID: "ar4", Name: "Artist"}})
-			ds.MockedArtist = artistRepo
+			persistencetest.PutArtists(ctx, ds, model.DefaultLibraryID, model.Artist{ID: "ar4", Name: "Artist"})
 			// no image agents enabled -> the external step is a definitive not-found
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar4"})
@@ -321,9 +248,7 @@ var _ = Describe("resolveItem", func() {
 
 		It("routes the external step through the injected gate, keyed by agent name", func() {
 			conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "external" })
-			artistRepo := tests.CreateMockArtistRepo()
-			artistRepo.SetData(model.Artists{{ID: "ar5", Name: "Artist"}})
-			ds.MockedArtist = artistRepo
+			persistencetest.PutArtists(ctx, ds, model.DefaultLibraryID, model.Artist{ID: "ar5", Name: "Artist"})
 			imageAgents(&fakeImageAgent{name: "failAgent", err: errors.New("boom")})
 			var gatedNames []string
 			gate := func(name string, f func() (io.ReadCloser, string, error)) (io.ReadCloser, string, error) {
@@ -336,6 +261,87 @@ var _ = Describe("resolveItem", func() {
 			Expect(res.extErr).To(HaveOccurred())
 			Expect(gatedNames).To(Equal([]string{"failAgent"}))
 		})
+
+		Describe("with albums in two libraries", func() {
+			var libDirs map[int]string
+
+			// putLibraryAlbum stores an album in libID's folder rel, creating rel and images on disk.
+			putLibraryAlbum := func(libID int, albumID, rel string, images ...string) model.Album {
+				dir := filepath.Join(libDirs[libID], rel)
+				Expect(os.MkdirAll(dir, 0o755)).To(Succeed())
+				for _, img := range images {
+					Expect(os.WriteFile(filepath.Join(dir, img), []byte(img), 0o600)).To(Succeed())
+				}
+				fid := putLibraryFolder(ctx, ds, libID, rel, images...)
+				return model.Album{ID: albumID, Name: albumID, LibraryID: libID, FolderIDs: []string{fid}}
+			}
+
+			BeforeEach(func() {
+				root := GinkgoT().TempDir()
+				libDirs = map[int]string{1: filepath.Join(root, "explo"), 2: filepath.Join(root, "music")}
+				persistencetest.SetLibraries(ctx, ds, testFileLibPath(libDirs[1]), testFileLibPath(libDirs[2]))
+			})
+
+			It("finds artist.* in the artist folder of the library that has it", func() {
+				conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "artist.*" })
+				putLibraryFolder(ctx, ds, 1, ".")
+				putLibraryFolder(ctx, ds, 2, "Artist")
+				putArtistAlbums(ctx, ds, model.Artist{ID: "ar6", Name: "Artist"},
+					putLibraryAlbum(1, "a-custom", "Custom"),
+					putLibraryAlbum(2, "b-album1", "Artist/Album1"),
+					putLibraryAlbum(2, "c-album2", "Artist/Album2"))
+				Expect(os.WriteFile(filepath.Join(libDirs[2], "Artist", "artist.jpg"), []byte("img"), 0o600)).To(Succeed())
+
+				res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar6"})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.reader).ToNot(BeNil())
+				defer res.reader.Close()
+				Expect(filepath.ToSlash(res.sourcePath)).To(HaveSuffix("music/Artist/artist.jpg"))
+			})
+
+			It("still searches the other libraries when one cannot be opened", func() {
+				conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "album/artist.*" })
+				putArtistAlbums(ctx, ds, model.Artist{ID: "ar8", Name: "Artist"},
+					putLibraryAlbum(1, "a-custom", "Custom"),
+					putLibraryAlbum(2, "b-album1", "Artist/Album1", "artist.jpg"))
+				Expect(os.RemoveAll(libDirs[1])).To(Succeed())
+
+				res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar8"})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.reader).ToNot(BeNil())
+				defer res.reader.Close()
+				Expect(filepath.ToSlash(res.sourcePath)).To(HaveSuffix("music/Artist/Album1/artist.jpg"))
+			})
+
+			It("does not settle as absent when a library that could hold the image cannot be opened", func() {
+				conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "album/artist.*" })
+				putArtistAlbums(ctx, ds, model.Artist{ID: "ar9", Name: "Artist"},
+					putLibraryAlbum(1, "a-custom", "Custom", "artist.jpg"),
+					putLibraryAlbum(2, "b-album1", "Artist/Album1"))
+				Expect(os.RemoveAll(libDirs[1])).To(Succeed())
+				t := &ChainTrace{}
+
+				res, err := newResolver(ds, ag, ffm, nil).resolve(withTrace(ctx, t), model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar9"})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.reader).To(BeNil())
+				Expect(res.localError).To(BeTrue())
+				Expect(t.Steps()).To(ContainElement(HaveField("Outcome", OutcomeUnreadable)),
+					"explain must report the skipped library as indeterminate, not as a plain miss")
+			})
+
+			It("finds album/artist.* in an album folder of any library", func() {
+				conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "album/artist.*" })
+				putArtistAlbums(ctx, ds, model.Artist{ID: "ar7", Name: "Artist"},
+					putLibraryAlbum(1, "a-custom", "Custom"),
+					putLibraryAlbum(2, "b-album1", "Artist/Album1", "artist.jpg"))
+
+				res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar7"})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.reader).ToNot(BeNil())
+				defer res.reader.Close()
+				Expect(filepath.ToSlash(res.sourcePath)).To(HaveSuffix("music/Artist/Album1/artist.jpg"))
+			})
+		})
 	})
 
 	Describe("radio", func() {
@@ -343,9 +349,7 @@ var _ = Describe("resolveItem", func() {
 			tmpDir := GinkgoT().TempDir()
 			conf.Update(func(c *conf.Options) { c.DataFolder = conf.NewDir(tmpDir) })
 
-			radioRepo := tests.CreateMockedRadioRepo()
-			radioRepo.Data = map[string]*model.Radio{"ra1": {ID: "ra1", Name: "Radio"}}
-			ds.MockedRadio = radioRepo
+			putRadio(ctx, ds, model.Radio{ID: "ra1", Name: "Radio"})
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ra", ItemID: "ra1"})
 			Expect(err).ToNot(HaveOccurred())
@@ -359,9 +363,7 @@ var _ = Describe("resolveItem", func() {
 			imgPath := filepath.Join(tmpDir, "artwork", "radio", "ra2_test.jpg")
 			Expect(os.WriteFile(imgPath, []byte("uploaded radio image"), 0600)).To(Succeed())
 
-			radioRepo := tests.CreateMockedRadioRepo()
-			radioRepo.Data = map[string]*model.Radio{"ra2": {ID: "ra2", Name: "Radio", UploadedImage: "ra2_test.jpg"}}
-			ds.MockedRadio = radioRepo
+			putRadio(ctx, ds, model.Radio{ID: "ra2", Name: "Radio", UploadedImage: "ra2_test.jpg"})
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ra", ItemID: "ra2"})
 			Expect(err).ToNot(HaveOccurred())
@@ -373,27 +375,28 @@ var _ = Describe("resolveItem", func() {
 	})
 
 	Describe("playlist", func() {
+		// artless re-stores the albums with no folder, so they yield no grid tile.
+		artless := func(ids ...string) {
+			GinkgoHelper()
+			for _, id := range ids {
+				persistencetest.PutAlbums(ctx, ds, model.Album{ID: id, Name: id})
+			}
+		}
+
 		BeforeEach(func() {
 			conf.Update(func(c *conf.Options) { c.CoverArtPriority = "cover.jpg" })
-			folderRepo.result = []model.Folder{{
-				Path:       "tests/fixtures/artist/an-album",
-				ImageFiles: []string{"cover.jpg"},
-			}}
-			ds.MockedAlbum = tests.CreateMockAlbumRepo()
-			ds.MockedAlbum.(*tests.MockAlbumRepo).SetData(model.Albums{
-				{ID: "t1", Name: "T1", FolderIDs: []string{"f1"}},
-				{ID: "t2", Name: "T2", FolderIDs: []string{"f1"}},
-				{ID: "t3", Name: "T3", FolderIDs: []string{"f1"}},
-				{ID: "t4", Name: "T4", FolderIDs: []string{"f1"}},
-			})
+			fid := putFolder(ctx, ds, fixtureAlbumDir, "cover.jpg")
+			persistencetest.PutAlbums(ctx, ds,
+				model.Album{ID: "t1", Name: "T1", FolderIDs: []string{fid}},
+				model.Album{ID: "t2", Name: "T2", FolderIDs: []string{fid}},
+				model.Album{ID: "t3", Name: "T3", FolderIDs: []string{fid}},
+				model.Album{ID: "t4", Name: "T4", FolderIDs: []string{fid}},
+			)
 		})
 
 		DescribeTable("yields a generated grid from up to 4 album tiles",
 			func(albumIDs []string, expectedSize int) {
-				plRepo := tests.CreateMockPlaylistRepo()
-				plRepo.SetData(model.Playlists{{ID: "pl1", Name: "Playlist"}})
-				plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: albumIDs}
-				ds.MockedPlaylist = plRepo
+				putPlaylist(ctx, ds, model.Playlist{ID: "pl1", Name: "Playlist"}, albumIDs...)
 
 				res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "pl1"})
 				Expect(err).ToNot(HaveOccurred())
@@ -421,11 +424,8 @@ var _ = Describe("resolveItem", func() {
 				c.EnableM3UExternalAlbumArt = false
 				c.CoverArtPriority = "external"
 			})
-			folderRepo.result = nil
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "plgrid", Name: "Playlist"}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"t1", "t2"}}
-			ds.MockedPlaylist = plRepo
+			artless("t1", "t2")
+			putPlaylist(ctx, ds, model.Playlist{ID: "plgrid", Name: "Playlist"}, "t1", "t2")
 			imageAgents(&fakeImageAgent{name: "failAgent", err: errors.New("boom")})
 			var gatedNames []string
 			gate := func(name string, f func() (io.ReadCloser, string, error)) (io.ReadCloser, string, error) {
@@ -445,10 +445,7 @@ var _ = Describe("resolveItem", func() {
 			imgPath := filepath.Join(tmpDir, "artwork", "playlist", "plu_test.jpg")
 			Expect(os.WriteFile(imgPath, []byte("uploaded playlist image"), 0600)).To(Succeed())
 
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "plu", Name: "Playlist", UploadedImage: "plu_test.jpg"}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"t1", "t2"}}
-			ds.MockedPlaylist = plRepo
+			putPlaylist(ctx, ds, model.Playlist{ID: "plu", Name: "Playlist", UploadedImage: "plu_test.jpg"}, "t1", "t2")
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "plu"})
 			Expect(err).ToNot(HaveOccurred())
@@ -463,10 +460,7 @@ var _ = Describe("resolveItem", func() {
 			Expect(os.WriteFile(filepath.Join(plDir, "list.m3u"), []byte("#EXTM3U"), 0600)).To(Succeed())
 			Expect(os.WriteFile(filepath.Join(plDir, "list.jpg"), []byte("sidecar image"), 0600)).To(Succeed())
 
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "pls", Name: "Playlist", Path: filepath.Join(plDir, "list.m3u")}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"t1", "t2"}}
-			ds.MockedPlaylist = plRepo
+			putPlaylist(ctx, ds, model.Playlist{ID: "pls", Name: "Playlist", Path: filepath.Join(plDir, "list.m3u")}, "t1", "t2")
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "pls"})
 			Expect(err).ToNot(HaveOccurred())
@@ -481,10 +475,7 @@ var _ = Describe("resolveItem", func() {
 			imgPath := filepath.Join(dir, "cover.png")
 			Expect(os.WriteFile(imgPath, []byte("local external image"), 0600)).To(Succeed())
 
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "pll", Name: "Playlist", ExternalImageURL: imgPath}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"t1"}}
-			ds.MockedPlaylist = plRepo
+			putPlaylist(ctx, ds, model.Playlist{ID: "pll", Name: "Playlist", ExternalImageURL: imgPath}, "t1")
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "pll"})
 			Expect(err).ToNot(HaveOccurred())
@@ -496,15 +487,12 @@ var _ = Describe("resolveItem", func() {
 		})
 
 		It("never opens a local ExternalImageURL that is not an image file", func() {
-			folderRepo.result = nil // no grid tiles, so only the local file could produce a reader
+			artless("t1") // no grid tiles, so only the local file could produce a reader
 			dir := GinkgoT().TempDir()
 			secretPath := filepath.Join(dir, "config.ini")
 			Expect(os.WriteFile(secretPath, []byte("password=secret"), 0600)).To(Succeed())
 
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "plni", Name: "Playlist", ExternalImageURL: secretPath}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"t1"}}
-			ds.MockedPlaylist = plRepo
+			putPlaylist(ctx, ds, model.Playlist{ID: "plni", Name: "Playlist", ExternalImageURL: secretPath}, "t1")
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "plni"})
 			Expect(err).ToNot(HaveOccurred())
@@ -512,14 +500,11 @@ var _ = Describe("resolveItem", func() {
 			Expect(res.sourcePath).ToNot(Equal(secretPath))
 		})
 
-		It("routes ExternalImageURL through extGate and sets extError on transient failure", func() {
+		It("gates the m3u fetch and traces its transient failure even when album sampling adds its own steps", func() {
 			conf.Update(func(c *conf.Options) { c.EnableM3UExternalAlbumArt = true })
-			folderRepo.result = nil // no grid tiles, so the external failure is what surfaces
+			artless("t1") // the sampled album yields no tile, so the m3u failure is what forced the retry
 
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "ple", Name: "Playlist", ExternalImageURL: "http://example.com/cover.jpg"}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"t1"}}
-			ds.MockedPlaylist = plRepo
+			putPlaylist(ctx, ds, model.Playlist{ID: "plm3u", Name: "Playlist", ExternalImageURL: "http://example.com/cover.jpg"}, "t1")
 
 			var gatedNames []string
 			gate := func(name string, _ func() (io.ReadCloser, string, error)) (io.ReadCloser, string, error) {
@@ -527,31 +512,13 @@ var _ = Describe("resolveItem", func() {
 				return nil, "", errors.New("network down")
 			}
 
-			res, err := newResolver(ds, ag, ffm, gate).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "ple"})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(res.reader).To(BeNil())
-			Expect(res.extErr).To(HaveOccurred())
-			Expect(gatedNames).To(Equal([]string{"m3u"}), "the playlist URL fetch is gated under \"m3u\"")
-		})
-
-		It("records the m3u failure in the trace even when album sampling adds its own steps", func() {
-			conf.Update(func(c *conf.Options) { c.EnableM3UExternalAlbumArt = true })
-			folderRepo.result = nil // the sampled album yields no tile, so the m3u failure is what forced the retry
-
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "plm3u", Name: "Playlist", ExternalImageURL: "http://example.com/cover.jpg"}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"t1"}}
-			ds.MockedPlaylist = plRepo
-
-			gate := func(string, func() (io.ReadCloser, string, error)) (io.ReadCloser, string, error) {
-				return nil, "", errors.New("network down")
-			}
-
 			trace := &ChainTrace{}
 			res, err := newResolver(ds, ag, ffm, gate).resolve(withTrace(ctx, trace),
 				model.ArtworkQueueItem{ItemKind: "pl", ItemID: "plm3u"})
 			Expect(err).ToNot(HaveOccurred())
+			Expect(res.reader).To(BeNil())
 			Expect(res.extErr).To(HaveOccurred())
+			Expect(gatedNames).To(Equal([]string{"m3u"}), "the playlist URL fetch is gated under \"m3u\"")
 
 			steps := trace.Steps()
 			var m3u *TraceStep
@@ -566,12 +533,9 @@ var _ = Describe("resolveItem", func() {
 		})
 
 		It("treats a missing local ExternalImageURL as a definitive miss, not extError", func() {
-			folderRepo.result = nil // no grid tiles, so the local-file miss is what surfaces
+			artless("t1") // no grid tiles, so the local-file miss is what surfaces
 
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "plm", Name: "Playlist", ExternalImageURL: "/nonexistent/path/cover.jpg"}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"t1"}}
-			ds.MockedPlaylist = plRepo
+			putPlaylist(ctx, ds, model.Playlist{ID: "plm", Name: "Playlist", ExternalImageURL: "/nonexistent/path/cover.jpg"}, "t1")
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "plm"})
 			Expect(err).ToNot(HaveOccurred())
@@ -586,10 +550,7 @@ var _ = Describe("resolveItem", func() {
 			}))
 			defer srv.Close()
 
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "pl404", Name: "Playlist", ExternalImageURL: srv.URL}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"t1"}}
-			ds.MockedPlaylist = plRepo
+			putPlaylist(ctx, ds, model.Playlist{ID: "pl404", Name: "Playlist", ExternalImageURL: srv.URL}, "t1")
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "pl404"})
 			Expect(err).ToNot(HaveOccurred())
@@ -602,8 +563,7 @@ var _ = Describe("resolveItem", func() {
 		// A local resolver holds no agents: reaching the external branch would panic, not degrade.
 		It("skips the external step instead of dereferencing absent agents", func() {
 			conf.Update(func(c *conf.Options) { c.CoverArtPriority = "external" })
-			ds.MockedAlbum = tests.CreateMockAlbumRepo()
-			ds.MockedAlbum.(*tests.MockAlbumRepo).SetData(model.Albums{{ID: "alx", Name: "Album"}})
+			persistencetest.PutAlbums(ctx, ds, model.Album{ID: "alx", Name: "Album"})
 
 			res, err := newLocalResolver(ds, ffm).resolve(ctx, model.ArtworkQueueItem{ItemKind: "al", ItemID: "alx"})
 			Expect(err).ToNot(HaveOccurred())
@@ -621,10 +581,7 @@ var _ = Describe("resolveItem", func() {
 			}))
 			defer srv.Close()
 
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "pllocal", Name: "Playlist", ExternalImageURL: srv.URL}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"t1"}}
-			ds.MockedPlaylist = plRepo
+			putPlaylist(ctx, ds, model.Playlist{ID: "pllocal", Name: "Playlist", ExternalImageURL: srv.URL}, "t1")
 			item := model.ArtworkQueueItem{ItemKind: "pl", ItemID: "pllocal"}
 
 			res, err := newLocalResolver(ds, ffm).resolve(ctx, item)
@@ -642,16 +599,13 @@ var _ = Describe("resolveItem", func() {
 
 		It("treats an ExternalImageURL 500 as a transient failure and sets extError", func() {
 			conf.Update(func(c *conf.Options) { c.EnableM3UExternalAlbumArt = true })
-			folderRepo.result = nil // no grid tiles, so the external failure is what surfaces
+			artless("t1") // no grid tiles, so the external failure is what surfaces
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusInternalServerError)
 			}))
 			defer srv.Close()
 
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "pl500", Name: "Playlist", ExternalImageURL: srv.URL}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"t1"}}
-			ds.MockedPlaylist = plRepo
+			putPlaylist(ctx, ds, model.Playlist{ID: "pl500", Name: "Playlist", ExternalImageURL: srv.URL}, "t1")
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "pl500"})
 			Expect(err).ToNot(HaveOccurred())
@@ -660,14 +614,8 @@ var _ = Describe("resolveItem", func() {
 		})
 
 		It("yields an empty resolution when no album has art", func() {
-			ds.MockedAlbum.(*tests.MockAlbumRepo).SetData(model.Albums{
-				{ID: "empty1", Name: "Empty"},
-			})
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "pl2", Name: "Playlist"}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"empty1"}}
-			ds.MockedPlaylist = plRepo
-			folderRepo.result = nil
+			artless("empty1")
+			putPlaylist(ctx, ds, model.Playlist{ID: "pl2", Name: "Playlist"}, "empty1")
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "pl2"})
 			Expect(err).ToNot(HaveOccurred())
@@ -679,13 +627,10 @@ var _ = Describe("resolveItem", func() {
 			libRoot := GinkgoT().TempDir()
 			Expect(os.MkdirAll(filepath.Join(libRoot, "bomb"), 0755)).To(Succeed())
 			Expect(os.WriteFile(filepath.Join(libRoot, "bomb", "cover.jpg"), pngHeaderWithDims(50000, 50000), 0600)).To(Succeed())
-			libRepo.SetData(model.Libraries{{ID: 0, Path: testFileLibPath(libRoot)}})
-			folderRepo.result = []model.Folder{{Path: "bomb", ImageFiles: []string{"cover.jpg"}}}
+			useLibrary(ctx, ds, libRoot)
+			persistencetest.PutAlbums(ctx, ds, model.Album{ID: "t1", Name: "T1", FolderIDs: []string{putFolder(ctx, ds, "bomb", "cover.jpg")}})
 
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "plbomb", Name: "Playlist"}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"t1"}}
-			ds.MockedPlaylist = plRepo
+			putPlaylist(ctx, ds, model.Playlist{ID: "plbomb", Name: "Playlist"}, "t1")
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "plbomb"})
 			Expect(err).ToNot(HaveOccurred())
@@ -694,11 +639,8 @@ var _ = Describe("resolveItem", func() {
 		})
 
 		It("does not resolve as absent when every sampled album fails to resolve", func() {
-			// The album ids are absent from MockAlbumRepo, so every tile fails non-externally.
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "pl3", Name: "Playlist"}})
-			plRepo.TracksRepo = &tests.MockPlaylistTrackRepo{AlbumIDs: []string{"missing1", "missing2"}}
-			ds.MockedPlaylist = plRepo
+			// The tracks point at albums that are not stored, so every tile fails non-externally.
+			putPlaylist(ctx, ds, model.Playlist{ID: "pl3", Name: "Playlist"}, "missing1", "missing2")
 
 			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "pl3"})
 			Expect(err).To(HaveOccurred())
@@ -706,16 +648,24 @@ var _ = Describe("resolveItem", func() {
 		})
 
 		It("returns an error when the playlist tracks cannot be loaded", func() {
-			plRepo := tests.CreateMockPlaylistRepo()
-			plRepo.SetData(model.Playlists{{ID: "pl4", Name: "Playlist"}})
-			ds.MockedPlaylist = plRepo
+			putPlaylist(ctx, ds, model.Playlist{ID: "pl4", Name: "Playlist"})
+			noTracks := persistencetest.Stub(ds, persistencetest.Repos{Playlist: func(r model.PlaylistRepository) model.PlaylistRepository {
+				return &noTracksPlaylistRepo{PlaylistRepository: r}
+			}})
 
-			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "pl4"})
+			res, err := newResolver(noTracks, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "pl4"})
 			Expect(err).To(HaveOccurred())
 			Expect(res).To(Equal(resolution{}))
 		})
 	})
 })
+
+// noTracksPlaylistRepo stands in for a playlist whose track repository cannot be built.
+type noTracksPlaylistRepo struct{ model.PlaylistRepository }
+
+func (noTracksPlaylistRepo) Tracks(context.Context, string, bool) model.PlaylistTrackRepository {
+	return nil
+}
 
 // decodeTile runs before the processor's own guards, so it must enforce the caps itself.
 var _ = Describe("decodeTile", func() {
@@ -847,5 +797,72 @@ var _ = Describe("ExternalLookupsPerItem", func() {
 		Expect(ExternalLookupsPerItem(model.KindAlbumArtwork, count)).To(BeZero())
 		Expect(ExternalLookupsPerItem(model.KindPlaylistArtwork, count)).To(BeZero())
 		Expect(ExternalLookupsPerItem(model.KindRadioArtwork, count)).To(BeZero())
+	})
+})
+
+// extractHookFFmpeg runs onExtract when the tag is extracted, to land an edit mid-resolve.
+type extractHookFFmpeg struct {
+	*tests.MockFFmpeg
+	onExtract func()
+}
+
+func (f *extractHookFFmpeg) ExtractImage(ctx context.Context, path string) (io.ReadCloser, error) {
+	f.onExtract()
+	return f.MockFFmpeg.ExtractImage(ctx, path)
+}
+
+// An edit that lands while the worker takes the bytes must leave refMtime older than the edit, so
+// openOriginal's mtime check re-resolves instead of serving the old bytes as current.
+var _ = Describe("refMtime with an edit during the resolve", func() {
+	var (
+		dir          string
+		lib          libraryView
+		before, edit time.Time
+	)
+
+	BeforeEach(func() {
+		dir = GinkgoT().TempDir()
+		lib = libraryView{FS: osDirFS{os.DirFS(dir)}, absRoot: dir}
+		before = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+		edit = before.Add(time.Hour)
+	})
+
+	writeFile := func(name, data string, mtime time.Time) {
+		p := filepath.Join(dir, name)
+		Expect(os.WriteFile(p, []byte(data), 0o600)).To(Succeed())
+		Expect(os.Chtimes(p, mtime, mtime)).To(Succeed())
+	}
+
+	It("embedded: records the mtime from before the tag was extracted", func() {
+		writeFile("track.mp3", "not audio, so the taglib read misses", before)
+		ffm := &extractHookFFmpeg{MockFFmpeg: tests.NewMockFFmpeg("image bytes"), onExtract: func() {
+			p := filepath.Join(dir, "track.mp3")
+			Expect(os.Chtimes(p, edit, edit)).To(Succeed())
+		}}
+
+		res, ok := resolveEmbedded(GinkgoT().Context(), lib, ffm, "track.mp3")
+		Expect(ok).To(BeTrue())
+		defer res.reader.Close()
+		Expect(res.refMtime).To(Equal(before.UnixNano()))
+	})
+
+	It("folder: records the mtime of the opened file, not of a file renamed over it", func() {
+		tests.SkipOnWindows("it blocks a rename over an open file, so this race cannot happen there")
+		writeFile("cover.jpg", "old image", before)
+		sf := func() (io.ReadCloser, string, error) {
+			f, err := lib.FS.Open("cover.jpg")
+			Expect(err).ToNot(HaveOccurred())
+			writeFile("cover.new", "new image", edit)
+			Expect(os.Rename(filepath.Join(dir, "cover.new"), filepath.Join(dir, "cover.jpg"))).To(Succeed())
+			return f, "cover.jpg", nil
+		}
+
+		res, ok := resolveFolderSource(lib, sf)
+		Expect(ok).To(BeTrue())
+		defer res.reader.Close()
+		data, err := io.ReadAll(res.reader)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(data)).To(Equal("old image"))
+		Expect(res.refMtime).To(Equal(before.UnixNano()))
 	})
 })

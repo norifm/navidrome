@@ -1,6 +1,7 @@
 package subsonic
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -14,10 +15,13 @@ import (
 )
 
 var _ = Describe("Users", func() {
+	var ctx context.Context
+
 	var router *Router
 	var testUser model.User
 
 	BeforeEach(func() {
+		ctx = GinkgoT().Context()
 		router = &Router{}
 
 		testUser = model.User{
@@ -44,7 +48,7 @@ var _ = Describe("Users", func() {
 			}
 
 			// Create request with user in context
-			req := httptest.NewRequest(http.MethodGet, "/rest/getUser?username=testuser", nil)
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/rest/getUser?username=testuser", nil)
 			ctx := request.WithUser(GinkgoT().Context(), testUser)
 			req = req.WithContext(ctx)
 
@@ -67,25 +71,8 @@ var _ = Describe("Users", func() {
 			Expect(userResponse.User.CoverArtRole).To(BeTrue())
 			Expect(userResponse.User.Folder).To(ContainElements(int32(10), int32(20)))
 
-			// Verify GetUsers response structure
 			Expect(usersResponse.Status).To(Equal(responses.StatusOK))
-			Expect(usersResponse.Users).ToNot(BeNil())
-			Expect(usersResponse.Users.User).To(HaveLen(1))
-
-			// Verify both methods return identical user data
-			singleUser := userResponse.User
-			userFromList := &usersResponse.Users.User[0]
-
-			Expect(singleUser.Username).To(Equal(userFromList.Username))
-			Expect(singleUser.Email).To(Equal(userFromList.Email))
-			Expect(singleUser.AdminRole).To(Equal(userFromList.AdminRole))
-			Expect(singleUser.StreamRole).To(Equal(userFromList.StreamRole))
-			Expect(singleUser.ScrobblingEnabled).To(Equal(userFromList.ScrobblingEnabled))
-			Expect(singleUser.DownloadRole).To(Equal(userFromList.DownloadRole))
-			Expect(singleUser.ShareRole).To(Equal(userFromList.ShareRole))
-			Expect(singleUser.CoverArtRole).To(Equal(userFromList.CoverArtRole))
-			Expect(singleUser.JukeboxRole).To(Equal(userFromList.JukeboxRole))
-			Expect(singleUser.Folder).To(Equal(userFromList.Folder))
+			Expect(usersResponse.Users.User).To(ConsistOf(*userResponse.User))
 		})
 	})
 
@@ -138,7 +125,7 @@ var _ = Describe("Users", func() {
 
 	Describe("GetUser authorization", func() {
 		It("should allow user to request their own information", func() {
-			req := httptest.NewRequest(http.MethodGet, "/rest/getUser?username=testuser", nil)
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/rest/getUser?username=testuser", nil)
 			ctx := request.WithUser(GinkgoT().Context(), testUser)
 			req = req.WithContext(ctx)
 
@@ -151,7 +138,7 @@ var _ = Describe("Users", func() {
 		})
 
 		It("should deny user from requesting another user's information", func() {
-			req := httptest.NewRequest(http.MethodGet, "/rest/getUser?username=anotheruser", nil)
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/rest/getUser?username=anotheruser", nil)
 			ctx := request.WithUser(GinkgoT().Context(), testUser)
 			req = req.WithContext(ctx)
 
@@ -167,7 +154,7 @@ var _ = Describe("Users", func() {
 		})
 
 		It("should return error when username parameter is missing", func() {
-			req := httptest.NewRequest(http.MethodGet, "/rest/getUser", nil)
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/rest/getUser", nil)
 			ctx := request.WithUser(GinkgoT().Context(), testUser)
 			req = req.WithContext(ctx)
 
@@ -178,7 +165,7 @@ var _ = Describe("Users", func() {
 		})
 
 		It("should return error when user context is missing", func() {
-			req := httptest.NewRequest(http.MethodGet, "/rest/getUser?username=testuser", nil)
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/rest/getUser?username=testuser", nil)
 
 			response, err := router.GetUser(req)
 

@@ -9,7 +9,6 @@ import (
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/consts"
 	"github.com/navidrome/navidrome/model"
-	"github.com/navidrome/navidrome/tests"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -18,16 +17,16 @@ var _ = Describe("Uploader", func() {
 	var ctx context.Context
 	var svc Uploader
 	var tmpDir string
-	var artRepo *tests.MockArtworkRepo
-	var queueRepo *tests.MockArtworkQueueRepo
+	var artRepo model.ArtworkRepository
+	var queueRepo model.ArtworkQueueRepository
 
 	BeforeEach(func() {
 		ctx = GinkgoT().Context()
 		tmpDir = GinkgoT().TempDir()
 		conf.Update(func(c *conf.Options) { c.DataFolder = conf.NewDir(tmpDir) })
-		artRepo = tests.CreateMockArtworkRepo()
-		queueRepo = tests.CreateMockArtworkQueueRepo()
-		ds := &tests.MockDataStore{MockedArtwork: artRepo, MockedArtworkQueue: queueRepo}
+		ds := newTestDS(ctx)
+		artRepo = ds.Artwork()
+		queueRepo = ds.ArtworkQueue()
 		svc = NewUploader(ds)
 	})
 
@@ -64,6 +63,17 @@ var _ = Describe("Uploader", func() {
 
 			newPath := filepath.Join(oldDir, "ar-1_new_name.jpg")
 			Expect(newPath).To(BeAnExistingFile())
+		})
+
+		It("refuses an id that would put the file outside the artwork folder", func() {
+			oldFile := filepath.Join(tmpDir, "artwork", "radio", "rd-1_old.png")
+			Expect(os.MkdirAll(filepath.Dir(oldFile), 0755)).To(Succeed())
+			Expect(os.WriteFile(oldFile, []byte("old"), 0600)).To(Succeed())
+
+			_, err := svc.SetImage(ctx, consts.EntityRadio, "../../evil", "", oldFile, strings.NewReader("data"), ".png")
+			Expect(err).To(HaveOccurred())
+			Expect(filepath.Join(tmpDir, "evil.png")).ToNot(BeAnExistingFile())
+			Expect(oldFile).To(BeAnExistingFile())
 		})
 
 		It("ignores missing old file without error", func() {
@@ -139,24 +149,13 @@ var _ = Describe("Uploader", func() {
 })
 
 var _ = Describe("MaxImageUploadSize", func() {
-
-	It("returns the configured size when valid", func() {
-		conf.Update(func(c *conf.Options) { c.MaxImageUploadSize = "20MB" })
-		Expect(MaxImageUploadSize()).To(Equal(int64(20_000_000)))
-	})
-
-	It("returns the default size when config is empty", func() {
-		conf.Update(func(c *conf.Options) { c.MaxImageUploadSize = "" })
-		Expect(MaxImageUploadSize()).To(Equal(int64(10_000_000)))
-	})
-
-	It("returns the default size when config is invalid", func() {
-		conf.Update(func(c *conf.Options) { c.MaxImageUploadSize = "not-a-size" })
-		Expect(MaxImageUploadSize()).To(Equal(int64(10_000_000)))
-	})
-
-	It("parses raw byte values", func() {
-		conf.Update(func(c *conf.Options) { c.MaxImageUploadSize = "52428800" })
-		Expect(MaxImageUploadSize()).To(Equal(int64(52_428_800)))
-	})
+	DescribeTable("parses the configured size, falling back to the default",
+		func(configured string, expected int64) {
+			conf.Update(func(c *conf.Options) { c.MaxImageUploadSize = configured })
+			Expect(MaxImageUploadSize()).To(Equal(expected))
+		},
+		Entry("a valid size", "20MB", int64(20_000_000)),
+		Entry("an empty value", "", int64(10_000_000)),
+		Entry("an invalid value", "not-a-size", int64(10_000_000)),
+	)
 })

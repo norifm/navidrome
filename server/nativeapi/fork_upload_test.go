@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/navidrome/navidrome/conf/configtest"
 	"github.com/navidrome/navidrome/core/auth"
+	"github.com/navidrome/navidrome/db"
 	"github.com/navidrome/navidrome/model"
+	"github.com/navidrome/navidrome/persistence"
+	"github.com/navidrome/navidrome/persistence/persistencetest"
 	"github.com/navidrome/navidrome/server"
 	"github.com/navidrome/navidrome/tests"
 	. "github.com/onsi/ginkgo/v2"
@@ -20,14 +22,13 @@ import (
 )
 
 var _ = Describe("Upload API (fork)", func() {
-	var ds *tests.MockDataStore
+	var ds model.DataStore
 	var router http.Handler
 	var adminToken, userToken string
 
 	BeforeEach(func() {
-		DeferCleanup(configtest.SetupConfig())
-		ds = &tests.MockDataStore{}
-		auth.Init(ds)
+		ds = persistence.New(db.Db())
+		auth.Init(GinkgoT().Context(), ds)
 
 		fallback := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
 		root := chi.NewRouter()
@@ -76,8 +77,7 @@ var _ = Describe("Upload API (fork)", func() {
 
 	It("does not overwrite an existing file", func() {
 		libraryPath := GinkgoT().TempDir()
-		library := model.Library{ID: 1, Name: "Music", Path: libraryPath}
-		Expect(ds.Library().Put(context.TODO(), &library)).To(Succeed())
+		persistencetest.SetLibraries(context.TODO(), ds, libraryPath)
 		target := filepath.Join(libraryPath, "song.mp3")
 		Expect(os.WriteFile(target, []byte("original"), 0o600)).To(Succeed())
 

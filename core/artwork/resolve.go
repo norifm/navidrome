@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/navidrome/navidrome/conf"
@@ -22,8 +23,8 @@ import (
 // resolution is one attempted acquisition outcome for an entity.
 type resolution struct {
 	reader     io.ReadCloser // nil when no source yielded an image
-	source     string        // model.ItemArtwork.Source value: "folder", "embedded", "external", "upload", "generated"
-	sourcePath string        // backing library/upload file (folder/upload: the image; embedded: the audio file); "" otherwise
+	source     string        // model.ItemArtwork.Source value: "folder", "embedded", "external" (m3u), "external:<agent>", "upload", "generated"
+	sourcePath string        // backing library/upload file (folder/upload: the image; embedded: the audio file), or the m3u image URL; "" otherwise
 	refMtime   int64         // sourcePath mtime (unix-nanoseconds) at resolution; 0 when no sourcePath
 	// a faulted external source, carrying the provider's requested delay when it named one.
 	// With no reader it forces failed (never absent); on a hit, serve this but retry later.
@@ -264,21 +265,16 @@ func (r *resolver) resolveArtist(ctx context.Context, artistID string) (resoluti
 	if err != nil {
 		return resolution{}, err
 	}
-	albumPaths, imgFiles, _, err := loadArtistAlbumRoots(ctx, r.ds, als)
+	libs, unreadable, err := loadArtistLibraries(ctx, r.ds, als)
 	if err != nil {
 		return resolution{}, err
 	}
-	artistFolder, _, err := loadArtistFolder(ctx, r.ds, als, albumPaths)
-	if err != nil {
-		return resolution{}, err
+	if unreadable {
+		// A skipped library may hold the image, so a miss must not settle the artist as absent.
+		chain.localErr = true
+		chain.record("library", OutcomeUnreadable, "a library holding the artist's albums could not be opened")
 	}
-	var lib libraryView
-	if len(als) > 0 {
-		lib, err = loadLibraryView(ctx, r.ds, als[0].LibraryID)
-		if err != nil {
-			return resolution{}, err
-		}
-	}
+	folderLibs := slices.DeleteFunc(slices.Clone(libs), func(l artistLibrary) bool { return l.folder == "" })
 
 	for pattern := range strings.SplitSeq(strings.ToLower(conf.Server().ArtistArtPriority), ",") {
 		pattern = strings.TrimSpace(pattern)
@@ -298,30 +294,48 @@ func (r *resolver) resolveArtist(ctx context.Context, artistID string) (resoluti
 				return res, nil
 			}
 		case strings.HasPrefix(pattern, "album/"):
-			if lib.FS == nil {
+			if len(libs) == 0 {
 				chain.record(pattern, OutcomeSkipped, "artist has no albums")
 				continue
 			}
-			res, ok := resolveFolderFile(ctx, lib, imgFiles, strings.TrimPrefix(pattern, "album/"))
+			albumPattern := strings.TrimPrefix(pattern, "album/")
+			res, ok := firstLibraryHit(libs, func(l artistLibrary) (resolution, bool) {
+				return resolveFolderFile(ctx, l.lib, l.imgFiles, albumPattern)
+			})
 			if res, ok = chain.try(pattern, res, ok); ok {
 				return res, nil
 			}
 		default:
-			if lib.FS == nil {
+			if len(libs) == 0 {
 				chain.record(pattern, OutcomeSkipped, "artist has no albums")
 				continue
 			}
-			if artistFolder == "" {
+			if len(folderLibs) == 0 {
 				chain.record(pattern, OutcomeSkipped, "no artist folder")
 				continue
 			}
-			res, ok := resolveArtistFolderPattern(ctx, lib, artistFolder, pattern)
+			res, ok := firstLibraryHit(folderLibs, func(l artistLibrary) (resolution, bool) {
+				return resolveArtistFolderPattern(ctx, l.lib, l.folder, pattern)
+			})
 			if res, ok = chain.try(pattern, res, ok); ok {
 				return res, nil
 			}
 		}
 	}
 	return chain.exhausted(), nil
+}
+
+// firstLibraryHit returns the first library's hit, or a miss that keeps any unreadable candidate.
+func firstLibraryHit(libs []artistLibrary, resolve func(artistLibrary) (resolution, bool)) (resolution, bool) {
+	var unreadable bool
+	for _, l := range libs {
+		res, ok := resolve(l)
+		if ok {
+			return res, true
+		}
+		unreadable = unreadable || res.localError
+	}
+	return resolution{localError: unreadable}, false
 }
 
 // PlaylistGridSamples is how many albums resolvePlaylist samples to build the generated grid.
@@ -379,7 +393,7 @@ func (r *resolver) resolvePlaylist(ctx context.Context, playlistID string) (reso
 	if tracks == nil {
 		return resolution{}, fmt.Errorf("resolvePlaylist: could not load tracks for playlist %s", pl.ID)
 	}
-	albumIDs, err := tracks.GetAlbumIDs(ctx, model.QueryOptions{Max: PlaylistGridSamples, Sort: "random()"})
+	albumIDs, err := tracks.GetAlbumIDs(ctx, model.QueryOptions{Max: PlaylistGridSamples, Sort: "random"})
 	if err != nil {
 		return resolution{}, err
 	}
@@ -468,7 +482,7 @@ func (r *resolver) resolveMediaFile(ctx context.Context, id string) (resolution,
 }
 
 // resolveDisc walks conf.Server().DiscArtPriority. Disc artwork keeps no state row and is never
-// queued: the serving path reads it through on every request, so this only ever explains.
+// queued: the serving path has its own read-through, so this only ever explains.
 func (r *resolver) resolveDisc(ctx context.Context, id string) (resolution, error) {
 	dr, err := newDiscArtworkReader(ctx, r.ds, model.ArtworkID{Kind: model.KindDiscArtwork, ID: id})
 	if err != nil {
@@ -516,11 +530,14 @@ func resolveEmbedded(ctx context.Context, lib libraryView, ffm ffmpeg.FFmpeg, em
 		return resolution{}, false
 	}
 	abs := lib.Abs(embedRel)
+	// Stat before extracting: an edit landing in between must leave refMtime older than the bytes,
+	// so the serve-time mtime check re-resolves instead of trusting stale bytes.
+	refMtime := mtimeViaFS(lib.FS, embedRel)
 	var unreadable bool
 	for _, sf := range []sourceFunc{fromTag(ctx, lib.FS, embedRel), fromFFmpegTag(ctx, ffm, abs)} {
 		r, _, err := sf()
 		if r != nil {
-			return resolution{reader: r, source: "embedded", sourcePath: abs, refMtime: mtimeViaFS(lib.FS, embedRel)}, true
+			return resolution{reader: r, source: "embedded", sourcePath: abs, refMtime: refMtime}, true
 		}
 		unreadable = unreadable || errors.Is(err, errSourceUnreadable)
 	}
@@ -534,7 +551,7 @@ func resolveFolderSource(lib libraryView, sf sourceFunc) (resolution, bool) {
 	if r == nil {
 		return resolution{localError: errors.Is(err, errSourceUnreadable)}, false
 	}
-	return resolution{reader: r, source: "folder", sourcePath: lib.Abs(path), refMtime: mtimeViaFS(lib.FS, path)}, true
+	return resolution{reader: r, source: "folder", sourcePath: lib.Abs(path), refMtime: openedMtime(r)}, true
 }
 
 func resolveFolderFile(ctx context.Context, lib libraryView, imgFiles []string, pattern string) (resolution, bool) {
@@ -570,7 +587,7 @@ func resolveArtistFolderPattern(ctx context.Context, lib libraryView, artistFold
 	if r == nil {
 		return resolution{localError: errors.Is(err, errSourceUnreadable)}, false
 	}
-	return resolution{reader: r, source: "folder", sourcePath: path, refMtime: mtimeOf(path)}, true
+	return resolution{reader: r, source: "folder", sourcePath: path, refMtime: openedMtime(r)}, true
 }
 
 // resolveLocalFile opens an absolute path directly. A missing path is "no source"; any other
@@ -585,11 +602,17 @@ func resolveLocalFile(path, source string) (resolution, bool) {
 		// still name what faulted in the trace.
 		return resolution{source: source, localError: !errors.Is(err, fs.ErrNotExist)}, false
 	}
-	return resolution{reader: f, source: source, sourcePath: path, refMtime: mtimeOf(path)}, true
+	return resolution{reader: f, source: source, sourcePath: path, refMtime: openedMtime(f)}, true
 }
 
-func mtimeOf(path string) int64 {
-	info, err := os.Stat(path)
+// openedMtime stats the open handle, so a file renamed over the path cannot lend its mtime to the old
+// bytes. A reader with no Stat returns 0, which turns off openOriginal's mtime check for that item.
+func openedMtime(r io.Reader) int64 {
+	f, ok := r.(interface{ Stat() (fs.FileInfo, error) })
+	if !ok {
+		return 0
+	}
+	info, err := f.Stat()
 	if err != nil {
 		return 0
 	}

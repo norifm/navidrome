@@ -22,6 +22,7 @@ import (
 	"github.com/navidrome/navidrome/server/events"
 	"github.com/navidrome/navidrome/tests"
 	"github.com/navidrome/navidrome/utils/singleton"
+	"github.com/onsi/gomega"
 	"go.uber.org/goleak"
 )
 
@@ -30,7 +31,6 @@ func BenchmarkScan(b *testing.B) {
 	defer goleak.VerifyNone(b,
 		goleak.IgnoreTopFunction("testing.(*B).run1"),
 		goleak.IgnoreAnyFunction("testing.(*B).doBench"),
-		// Ignore database/sql.(*DB).connectionOpener, as we are not closing the database connection
 		goleak.IgnoreAnyFunction("database/sql.(*DB).connectionOpener"),
 		// A preceding TestScanner leaves Ginkgo's interrupt handler running.
 		goleak.IgnoreTopFunction("github.com/onsi/ginkgo/v2/internal/interrupt_handler.(*InterruptHandler).registerForInterrupts.func2"),
@@ -41,6 +41,8 @@ func BenchmarkScan(b *testing.B) {
 	)
 
 	tests.Init(b, false)
+	// storagetest builds its fixtures with Gomega assertions
+	gomega.RegisterTestingT(b)
 
 	tmpDir := b.TempDir()
 	conf.Update(func(c *conf.Options) {

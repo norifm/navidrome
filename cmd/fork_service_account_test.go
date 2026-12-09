@@ -5,22 +5,23 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/navidrome/navidrome/db"
 	"github.com/navidrome/navidrome/model"
-	"github.com/navidrome/navidrome/tests"
+	"github.com/navidrome/navidrome/persistence"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
 
 var _ = Describe("provisionServiceAccount", func() {
-	var ds *tests.MockDataStore
-	var users *tests.MockedUserRepo
-	var props *tests.MockedPropertyRepo
+	var ds model.DataStore
+	var users model.UserRepository
+	var props model.PropertyRepository
 	ctx := context.Background()
 
 	BeforeEach(func() {
-		users = tests.CreateMockUserRepo()
-		props = &tests.MockedPropertyRepo{}
-		ds = &tests.MockDataStore{MockedUser: users, MockedProperty: props}
+		ds = persistence.New(db.Db())
+		users = ds.User()
+		props = ds.Property()
 	})
 
 	addAdmin := func() {
@@ -39,7 +40,7 @@ var _ = Describe("provisionServiceAccount", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(len(password)).To(BeNumerically(">=", 40))
 
-		user, err := users.FindByUsername(ctx, "octo-fiesta")
+		user, err := users.FindByUsernameWithPassword(ctx, "octo-fiesta")
 		Expect(err).ToNot(HaveOccurred())
 		Expect(user.IsAdmin).To(BeTrue())
 		Expect(user.Password).To(Equal(password))
@@ -54,7 +55,7 @@ var _ = Describe("provisionServiceAccount", func() {
 		Expect(err).ToNot(HaveOccurred())
 
 		Expect(second).ToNot(Equal(first))
-		user, _ := users.FindByUsername(ctx, "octo-fiesta")
+		user, _ := users.FindByUsernameWithPassword(ctx, "octo-fiesta")
 		Expect(user.Password).To(Equal(second))
 	})
 
@@ -64,7 +65,7 @@ var _ = Describe("provisionServiceAccount", func() {
 
 		_, err := provisionServiceAccount(ctx, ds, "octo-fiesta")
 		Expect(err).To(MatchError(ContainSubstring("refusing to take it over")))
-		user, _ := users.FindByUsername(ctx, "octo-fiesta")
+		user, _ := users.FindByUsernameWithPassword(ctx, "octo-fiesta")
 		Expect(user.IsAdmin).To(BeFalse())
 		Expect(user.Password).To(Equal("mine"))
 	})

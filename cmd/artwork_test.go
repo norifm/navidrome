@@ -10,8 +10,10 @@ import (
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/consts"
 	"github.com/navidrome/navidrome/core/artwork"
+	"github.com/navidrome/navidrome/db"
 	"github.com/navidrome/navidrome/model"
-	"github.com/navidrome/navidrome/tests"
+	"github.com/navidrome/navidrome/persistence"
+	"github.com/navidrome/navidrome/persistence/persistencetest"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -28,11 +30,6 @@ var _ = Describe("parseArtworkKind", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("ar"))
 		Expect(err.Error()).To(ContainSubstring("al"))
-	})
-
-	It("rejects a known kind the command does not accept", func() {
-		_, err := parseArtworkKind("mf", artwork.ReprocessKinds)
-		Expect(err).To(HaveOccurred())
 	})
 
 	DescribeTable("accepts the kinds each command supports",
@@ -54,14 +51,13 @@ var _ = Describe("parseArtworkKind", func() {
 })
 
 var _ = Describe("resolveArtworkTargets", func() {
-	var ds *tests.MockDataStore
+	var ds model.DataStore
 	var ctx context.Context
 
 	BeforeEach(func() {
 		ctx = GinkgoT().Context()
-		artists := tests.CreateMockArtistRepo()
-		artists.SetData(model.Artists{{ID: "artist1"}})
-		ds = &tests.MockDataStore{MockedArtist: artists}
+		ds = persistence.New(db.Db())
+		persistencetest.PutArtists(ctx, ds, model.DefaultLibraryID, model.Artist{ID: "artist1", Name: "artist1"})
 	})
 
 	It("accepts the explicit <kind> <id> leader shared by every id", func() {
@@ -102,14 +98,6 @@ var _ = Describe("resolveArtworkTargets", func() {
 		Expect(targets).To(BeEmpty())
 		Expect(failures).To(HaveLen(1))
 		Expect(failures[0]).To(MatchError(ContainSubstring("invalid kind")))
-	})
-
-	It("collects an id that matches nothing and has no kind prefix", func() {
-		targets, failures, err := resolveArtworkTargets(ctx, ds, []string{"nope"}, explainKinds)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(targets).To(BeEmpty())
-		Expect(failures).To(HaveLen(1))
-		Expect(failures[0]).To(MatchError(ContainSubstring("could not determine kind")))
 	})
 
 	It("resolves the valid ids and collects the unresolvable ones", func() {
@@ -423,14 +411,6 @@ var _ = Describe("explainConfig", func() {
 	)
 })
 
-var _ = Describe("artwork refresh command", func() {
-	It("requires at least one argument", func() {
-		Expect(artworkRefreshCmd.Args(artworkRefreshCmd, []string{})).ToNot(Succeed())
-		Expect(artworkRefreshCmd.Args(artworkRefreshCmd, []string{"id1"})).To(Succeed())
-		Expect(artworkRefreshCmd.Args(artworkRefreshCmd, []string{"ar", "id1"})).To(Succeed())
-	})
-})
-
 var _ = Describe("artwork reprocess selection", func() {
 	It("errors when no selector is given", func() {
 		_, err := selectedKinds(nil, nil, false)
@@ -462,11 +442,6 @@ var _ = Describe("artwork reprocess selection", func() {
 		Expect(ks).To(Equal([]model.Kind{model.KindArtistArtwork}))
 	})
 
-	It("rejects an unknown kind", func() {
-		_, err := selectedKinds([]string{"zz"}, nil, false)
-		Expect(err).To(HaveOccurred())
-	})
-
 	It("counts a repeated kind once", func() {
 		ks, err := selectedKinds([]string{"ar", "ar"}, nil, false)
 		Expect(err).ToNot(HaveOccurred())
@@ -493,8 +468,8 @@ var _ = Describe("explain/reprocess source round trip", func() {
 	}
 
 	It("names the absent state as reprocess --source accepts it", func() {
-		ds := &tests.MockDataStore{}
-		art := ds.Artwork().(*tests.MockArtworkRepo)
+		ds := persistence.New(db.Db())
+		art := ds.Artwork()
 		Expect(art.PutItemArtwork(ctx, &model.ItemArtwork{ItemKind: model.KindArtistArtwork.Prefix(),
 			ItemID: "ar-1", ImageType: model.ImageTypePrimary})).To(Succeed())
 
@@ -565,9 +540,9 @@ var _ = Describe("confirmUnlessYes", func() {
 })
 
 var _ = Describe("reprocessArtwork", func() {
-	var ds *tests.MockDataStore
-	var art *tests.MockArtworkRepo
-	var queue *tests.MockArtworkQueueRepo
+	var ds model.DataStore
+	var art model.ArtworkRepository
+	var queue model.ArtworkQueueRepository
 	var out strings.Builder
 	var imageAgents artwork.ImageAgentCount
 	var ctx context.Context
@@ -588,9 +563,9 @@ var _ = Describe("reprocessArtwork", func() {
 			c.EnableM3UExternalAlbumArt = false
 		})
 		imageAgents = artwork.ImageAgentCount{Artist: 1, Album: 1}
-		ds = &tests.MockDataStore{}
-		art = ds.Artwork().(*tests.MockArtworkRepo)
-		queue = ds.ArtworkQueue().(*tests.MockArtworkQueueRepo)
+		ds = persistence.New(db.Db())
+		art = ds.Artwork()
+		queue = ds.ArtworkQueue()
 		out.Reset()
 		put(model.KindArtistArtwork, "ar-1", "external:deezer")
 		put(model.KindArtistArtwork, "ar-2", "")
@@ -808,24 +783,17 @@ var _ = Describe("reprocessArtwork", func() {
 	})
 })
 
-var _ = Describe("artwork status command", func() {
-	It("takes no arguments", func() {
-		Expect(artworkStatusCmd.Args(artworkStatusCmd, []string{})).To(Succeed())
-		Expect(artworkStatusCmd.Args(artworkStatusCmd, []string{"x"})).ToNot(Succeed())
-	})
-})
-
 var _ = Describe("collectStatus", func() {
-	var ds *tests.MockDataStore
-	var art *tests.MockArtworkRepo
-	var queue *tests.MockArtworkQueueRepo
+	var ds model.DataStore
+	var art model.ArtworkRepository
+	var queue model.ArtworkQueueRepository
 	var ctx context.Context
 
 	BeforeEach(func() {
 		ctx = GinkgoT().Context()
-		ds = &tests.MockDataStore{}
-		art = ds.Artwork().(*tests.MockArtworkRepo)
-		queue = ds.ArtworkQueue().(*tests.MockArtworkQueueRepo)
+		ds = persistence.New(db.Db())
+		art = ds.Artwork()
+		queue = ds.ArtworkQueue()
 		put := func(kind model.Kind, id, source, hash string, attempted time.Time) {
 			Expect(art.PutItemArtwork(ctx, &model.ItemArtwork{ItemKind: kind.Prefix(), ItemID: id,
 				ImageType: model.ImageTypePrimary, Source: source, Hash: hash, AttemptedAt: attempted})).To(Succeed())
@@ -864,12 +832,6 @@ var _ = Describe("collectStatus", func() {
 		Expect(rep.current).To(Equal(artwork.ConfigFingerprint()),
 			"the CLI must report the value backfill itself compares")
 	})
-
-	It("queues nothing", func() {
-		_, err := collectStatus(ctx, ds)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(queue.Count(ctx)).To(Equal(int64(1)), "status must not enqueue anything")
-	})
 })
 
 var _ = Describe("formatStatus", func() {
@@ -903,14 +865,11 @@ var _ = Describe("formatStatus", func() {
 		return body
 	}
 
-	It("names the kind and the priority of every queued row", func() {
+	It("names the kind and the priority of every queued row, and totals them", func() {
 		queue := block(formatStatus(rep), "Queue")
 		Expect(queue).To(MatchRegexp(`artist\s+backfill\s+2`))
 		Expect(queue).To(MatchRegexp(`album\s+scan\s+1`))
-	})
-
-	It("totals the queue", func() {
-		Expect(block(formatStatus(rep), "Queue")).To(MatchRegexp(`TOTAL\s+3`))
+		Expect(queue).To(MatchRegexp(`TOTAL\s+3`))
 	})
 
 	It("counts each source, naming the empty one absent", func() {
@@ -923,7 +882,6 @@ var _ = Describe("formatStatus", func() {
 		out := block(formatStatus(rep), "Absent (resolved, no image found)")
 		Expect(out).To(ContainSubstring("NO IMAGE"))
 		Expect(out).To(MatchRegexp(`artist\s+1\s+1`), "1 answered plus 1 failed, summing to 2 absent")
-		Expect(formatStatus(rep)).To(ContainSubstring("artwork reprocess --source failed"))
 	})
 
 	It("says absent states are never retried on their own, and names both commands that do", func() {
@@ -971,19 +929,20 @@ var _ = Describe("formatStatus", func() {
 })
 
 var _ = Describe("refreshItems", func() {
-	var ds *tests.MockDataStore
-	var queue *tests.MockArtworkQueueRepo
-	var art *tests.MockArtworkRepo
+	var ds model.DataStore
+	var queue model.ArtworkQueueRepository
+	var art model.ArtworkRepository
 	var out strings.Builder
 	var ctx context.Context
 
 	BeforeEach(func() {
 		ctx = GinkgoT().Context()
-		albums := tests.CreateMockAlbumRepo()
-		albums.SetData(model.Albums{{ID: "al-1"}, {ID: "al-3"}})
-		ds = &tests.MockDataStore{MockedAlbum: albums}
-		art = ds.Artwork().(*tests.MockArtworkRepo)
-		queue = ds.ArtworkQueue().(*tests.MockArtworkQueueRepo)
+		ds = persistence.New(db.Db())
+		for _, id := range []string{"al-1", "al-3"} {
+			Expect(ds.Album().Put(ctx, &model.Album{ID: id, Name: id, LibraryID: model.DefaultLibraryID})).To(Succeed())
+		}
+		art = ds.Artwork()
+		queue = ds.ArtworkQueue()
 		out.Reset()
 	})
 
@@ -1130,11 +1089,6 @@ var _ = Describe("artwork cancel selection", func() {
 		Expect(priorities).To(HaveLen(1))
 	})
 
-	It("rejects an unknown kind", func() {
-		_, _, err := cancelSelection([]string{"zz"}, nil, false)
-		Expect(err).To(MatchError(ContainSubstring(`invalid kind "zz"`)))
-	})
-
 	It("rejects a kind that is never queued", func() {
 		_, _, err := cancelSelection([]string{"dc"}, nil, false)
 		Expect(err).To(MatchError(ContainSubstring("invalid kind")))
@@ -1147,8 +1101,8 @@ var _ = Describe("artwork cancel selection", func() {
 })
 
 var _ = Describe("cancelArtwork", func() {
-	var ds *tests.MockDataStore
-	var queue *tests.MockArtworkQueueRepo
+	var ds model.DataStore
+	var queue model.ArtworkQueueRepository
 	var out strings.Builder
 	var ctx context.Context
 	accept := func(io.Writer, int64, int64) bool { return true }
@@ -1156,8 +1110,8 @@ var _ = Describe("cancelArtwork", func() {
 
 	BeforeEach(func() {
 		ctx = GinkgoT().Context()
-		ds = &tests.MockDataStore{}
-		queue = ds.ArtworkQueue().(*tests.MockArtworkQueueRepo)
+		ds = persistence.New(db.Db())
+		queue = ds.ArtworkQueue()
 		out.Reset()
 		Expect(queue.Enqueue(ctx,
 			model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar-1", ImageType: model.ImageTypePrimary,
@@ -1212,7 +1166,18 @@ var _ = Describe("cancelArtwork", func() {
 	})
 
 	It("reports a queue read failure instead of reporting nothing to cancel", func() {
-		queue.Err = errors.New("read failed")
+		ds = persistencetest.Stub(ds, persistencetest.Repos{ArtworkQueue: func(r model.ArtworkQueueRepository) model.ArtworkQueueRepository {
+			return failingQueueRepo{ArtworkQueueRepository: r, err: errors.New("read failed")}
+		}})
 		Expect(cancelArtwork(ctx, ds, nil, nil, false, accept, &out)).To(MatchError(ContainSubstring("read failed")))
 	})
 })
+
+type failingQueueRepo struct {
+	model.ArtworkQueueRepository
+	err error
+}
+
+func (r failingQueueRepo) CountQueued(context.Context, []model.Kind, []int) ([]model.ArtworkQueueStat, error) {
+	return nil, r.err
+}

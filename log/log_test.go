@@ -1,11 +1,14 @@
 package log
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"testing"
 	"time"
 
@@ -47,12 +50,6 @@ var _ = Describe("Logger", func() {
 			Expect(hook.LastEntry().Data).To(BeEmpty())
 		})
 
-		It("Empty context", func() {
-			Error(ctx, "Simple Message")
-			Expect(hook.LastEntry().Message).To(Equal("Simple Message"))
-			Expect(hook.LastEntry().Data).To(BeEmpty())
-		})
-
 		It("logs messages with two kv pairs", func() {
 			Error("Simple Message", "key1", "value1", "key2", "value2")
 			Expect(hook.LastEntry().Message).To(Equal("Simple Message"))
@@ -77,7 +74,7 @@ var _ = Describe("Logger", func() {
 
 		It("can get data from the request's context", func() {
 			ctx = NewContext(ctx, "foo", "bar")
-			req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 
 			Error(req, "Simple Message", "key1", "value1")
 
@@ -95,9 +92,9 @@ var _ = Describe("Logger", func() {
 
 		It("logs source file and line number, if requested", func() {
 			SetLogSourceLine(true)
+			_, _, line, _ := runtime.Caller(0)
 			Error("A crash happened")
-			// NOTE: This assertion breaks if the line number above changes
-			Expect(hook.LastEntry().Data[" source"]).To(ContainSubstring("/log/log_test.go:98"))
+			Expect(hook.LastEntry().Data[" source"]).To(ContainSubstring(fmt.Sprintf("/log/log_test.go:%d", line+1)))
 			Expect(hook.LastEntry().Message).To(Equal("A crash happened"))
 		})
 
@@ -111,33 +108,40 @@ var _ = Describe("Logger", func() {
 			Error("Simple Message", "key1", t)
 			Expect(hook.LastEntry().Data["key1"]).To(Equal("nil"))
 		})
+
+		It("passes the call's context to hooks", func() {
+			ctx := WithSecrets(GinkgoT().Context(), "s3cr3t-value")
+			Error(ctx, "Simple Message")
+			Expect(hook.LastEntry().Context).To(Equal(ctx))
+
+			Error(httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil), "Simple Message")
+			Expect(hook.LastEntry().Context).To(Equal(ctx))
+		})
+
+		It("redacts the context's secrets when redacting is on", func() {
+			l.AddHook(redacted)
+			ctx := WithSecrets(NewContext(GinkgoT().Context(), "user", "admin"), "s3cr3t-value")
+
+			var buf bytes.Buffer
+			l.SetOutput(&buf)
+			Error(ctx, "Saving s3cr3t-value", "args", map[string]any{"value": "s3cr3t-value"})
+			Expect(buf.String()).ToNot(ContainSubstring("s3cr3t-value"))
+			Expect(buf.String()).To(ContainSubstring("user=admin"))
+		})
 	})
 
-	Describe("Levels", func() {
-		BeforeEach(func() {
+	DescribeTable("Levels",
+		func(logger func(...any), expected logrus.Level) {
 			SetLevel(LevelTrace)
-		})
-		It("logs error messages", func() {
-			Error("msg")
-			Expect(hook.LastEntry().Level).To(Equal(logrus.ErrorLevel))
-		})
-		It("logs warn messages", func() {
-			Warn("msg")
-			Expect(hook.LastEntry().Level).To(Equal(logrus.WarnLevel))
-		})
-		It("logs info messages", func() {
-			Info("msg")
-			Expect(hook.LastEntry().Level).To(Equal(logrus.InfoLevel))
-		})
-		It("logs debug messages", func() {
-			Debug("msg")
-			Expect(hook.LastEntry().Level).To(Equal(logrus.DebugLevel))
-		})
-		It("logs trace messages", func() {
-			Trace("msg")
-			Expect(hook.LastEntry().Level).To(Equal(logrus.TraceLevel))
-		})
-	})
+			logger("msg")
+			Expect(hook.LastEntry().Level).To(Equal(expected))
+		},
+		Entry("Error", Error, logrus.ErrorLevel),
+		Entry("Warn", Warn, logrus.WarnLevel),
+		Entry("Info", Info, logrus.InfoLevel),
+		Entry("Debug", Debug, logrus.DebugLevel),
+		Entry("Trace", Trace, logrus.TraceLevel),
+	)
 
 	Describe("LogLevels", func() {
 		BeforeEach(func() {
@@ -224,38 +228,24 @@ var _ = Describe("Logger", func() {
 		It("returns the logger from request's context if it has one", func() {
 			logger := logrus.NewEntry(logrus.New())
 			ctx = context.WithValue(ctx, loggerCtxKey, logger)
-			req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 
 			Expect(extractLogger(req)).To(Equal(logger))
 		})
 	})
 
-	Describe("SetLevelString", func() {
-		It("converts Fatal level", func() {
-			SetLevelString("Fatal")
-			Expect(CurrentLevel()).To(Equal(LevelFatal))
-		})
-		It("converts Error level", func() {
-			SetLevelString("ERROR")
-			Expect(CurrentLevel()).To(Equal(LevelError))
-		})
-		It("converts Warn level", func() {
-			SetLevelString("warn")
-			Expect(CurrentLevel()).To(Equal(LevelWarn))
-		})
-		It("converts Info level", func() {
-			SetLevelString("info")
-			Expect(CurrentLevel()).To(Equal(LevelInfo))
-		})
-		It("converts Debug level", func() {
-			SetLevelString("debug")
-			Expect(CurrentLevel()).To(Equal(LevelDebug))
-		})
-		It("converts Trace level", func() {
-			SetLevelString("trace")
-			Expect(CurrentLevel()).To(Equal(LevelTrace))
-		})
-	})
+	DescribeTable("SetLevelString",
+		func(input string, expected Level) {
+			SetLevelString(input)
+			Expect(CurrentLevel()).To(Equal(expected))
+		},
+		Entry("Fatal", "Fatal", LevelFatal),
+		Entry("ERROR", "ERROR", LevelError),
+		Entry("warn", "warn", LevelWarn),
+		Entry("info", "info", LevelInfo),
+		Entry("debug", "debug", LevelDebug),
+		Entry("trace", "trace", LevelTrace),
+	)
 
 	Describe("Redact", func() {
 		Describe("Subsonic API password", func() {
@@ -287,7 +277,8 @@ var _ = Describe("Logger", func() {
 				"X-Nd-Authorization":   {"Bearer nd-secret"},
 				"User-Agent":           {"Finamp/1.0"},
 			}
-			blob, _ := json.Marshal(h)
+			blob, err := json.Marshal(h)
+			Expect(err).ToNot(HaveOccurred())
 			got := Redact(string(blob))
 			Expect(got).ToNot(ContainSubstring("secret"))
 			Expect(got).To(ContainSubstring(`"User-Agent":["Finamp/1.0"]`))
