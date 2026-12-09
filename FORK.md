@@ -9,7 +9,7 @@ that do not exist upstream, so normal upstream merges have no overlapping edits 
 | --- | --- |
 | `.github/README.md` | Fork landing page shown by GitHub |
 | `.github/workflows/fork-pipeline.yml` | Fork CI and GHCR publication |
-| `.github/workflows/sync-upstream.yml` | Daily upstream synchronization |
+| `.github/workflows/sync-upstream.yml`, `.github/sync-upstream.sh` | Daily upstream synchronization |
 | `server/nativeapi/fork_upload.go` | Music upload API (`POST /api/upload`) |
 | `server/nativeapi/fork_upload_test.go` | Upload route and authentication tests |
 | `cmd/fork_service_account.go` | `navidrome service-account` command for companion services |
@@ -42,16 +42,19 @@ runs.
 
 ## Automatic synchronization
 
-The sync workflow calls GitHub's native `merge-upstream` API. This handles ordinary upstream files and workflow files
-without a personal access token. GitHub's workflow token intentionally suppresses push-triggered workflows, so a
-successful non-empty sync explicitly dispatches `fork-pipeline.yml`; a no-op sync starts no build.
-
-Merge conflicts make the sync job fail without committing conflict markers. Resolve one locally with:
+`.github/workflows/sync-upstream.yml` runs `.github/sync-upstream.sh` daily: it merges `navidrome/navidrome@master`
+and pushes only when the build and the Go tests pass; the push starts `fork-pipeline.yml`. A conflict or a failing
+check (an upstream API change can break fork code without a conflict) goes to Claude Code with this guide, when the
+`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` secret is set. When its result passes the checks it is pushed;
+otherwise a `sync/upstream-*` pull request is left with the details. Resolve one by hand with:
 
 ```sh
 git fetch upstream
 git merge upstream/master
 ```
+
+Upstream's tests run against a real per-suite database (`persistence.New(db.Db())`, `persistencetest.SetLibraries`),
+and fork tests use the same.
 
 ## Adding fork behavior
 
