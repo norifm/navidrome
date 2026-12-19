@@ -16,9 +16,10 @@ var _ = Describe("provisionServiceAccount", func() {
 	var ds model.DataStore
 	var users model.UserRepository
 	var props model.PropertyRepository
-	ctx := context.Background()
+	var ctx context.Context
 
 	BeforeEach(func() {
+		ctx = GinkgoT().Context()
 		ds = persistence.New(db.Db())
 		users = ds.User()
 		props = ds.Property()

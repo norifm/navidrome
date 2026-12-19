@@ -189,12 +189,15 @@ func (api *uploadRouter) uploadAndScan(w http.ResponseWriter, r *http.Request) {
 	mf := mfs[0]
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"id":        mf.ID,
-		"path":      mf.Path,
-		"libraryId": mf.LibraryID,
-		"title":     mf.Title,
-	})
+	uploaded := struct {
+		ID        string `json:"id"`
+		Path      string `json:"path"`
+		LibraryID int    `json:"libraryId"`
+		Title     string `json:"title"`
+	}{mf.ID, mf.Path, mf.LibraryID, mf.Title}
+	if err := json.NewEncoder(w).Encode(uploaded); err != nil {
+		log.Error(r.Context(), "Upload: could not write the response", "id", mf.ID, err)
+	}
 }
 
 func sanitizeRelPath(p string) (string, error) {
@@ -203,11 +206,11 @@ func sanitizeRelPath(p string) (string, error) {
 		return "", nil
 	}
 	if filepath.IsAbs(p) || strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) {
-		return "", fmt.Errorf("folder must be a relative path")
+		return "", errors.New("folder must be a relative path")
 	}
 	cleaned := filepath.Clean(p)
 	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("invalid folder path: traversal not allowed")
+		return "", errors.New("invalid folder path: traversal not allowed")
 	}
 	if cleaned == "." {
 		return "", nil

@@ -2,7 +2,6 @@ package nativeapi
 
 import (
 	"bytes"
-	"context"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -37,8 +36,8 @@ var _ = Describe("Upload API (fork)", func() {
 
 		adminUser := model.User{ID: "admin-1", UserName: "admin", IsAdmin: true, NewPassword: "adminpass"}
 		regularUser := model.User{ID: "user-1", UserName: "regular", IsAdmin: false, NewPassword: "userpass"}
-		Expect(ds.User().Put(context.TODO(), &adminUser)).To(Succeed())
-		Expect(ds.User().Put(context.TODO(), &regularUser)).To(Succeed())
+		Expect(ds.User().Put(GinkgoT().Context(), &adminUser)).To(Succeed())
+		Expect(ds.User().Put(GinkgoT().Context(), &regularUser)).To(Succeed())
 
 		var err error
 		adminToken, err = auth.CreateToken(&adminUser)
@@ -77,7 +76,7 @@ var _ = Describe("Upload API (fork)", func() {
 
 	It("does not overwrite an existing file", func() {
 		libraryPath := GinkgoT().TempDir()
-		persistencetest.SetLibraries(context.TODO(), ds, libraryPath)
+		persistencetest.SetLibraries(GinkgoT().Context(), ds, libraryPath)
 		target := filepath.Join(libraryPath, "song.mp3")
 		Expect(os.WriteFile(target, []byte("original"), 0o600)).To(Succeed())
 
